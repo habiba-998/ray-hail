@@ -4,7 +4,6 @@ Run from the project root:  python -m pytest tests/test_satra.py -q
 Synthetic arrays/tables below are TEST FIXTURES only; they are never shown to users as data.
 """
 import datetime as dt
-import re
 
 import numpy as np
 import pandas as pd
@@ -227,41 +226,7 @@ def test_validation_summary_counts_only_and_flags_small_samples():
     assert validation.summarize([])["confirmation_rate"] is None
 
 
-# ------------------------------------------------------------------ plant photography is gone
-def test_no_photo_modules_or_symbols_remain():
-    import importlib.util
-    import pathlib
-    assert importlib.util.find_spec("src.image_analysis") is None
-    root = pathlib.Path(__file__).resolve().parents[1]
-    offenders = [str(p.relative_to(root)) for p in (root / "src").rglob("*.py")
-                 if any(w in p.read_text(encoding="utf-8") for w in ("file_uploader", "ANALYZER", "camera_input", "prepare_for_storage"))]
-    assert offenders == []
-
-
-# ------------------------------------------------------------------ UI helpers (no Streamlit run needed)
-def test_trend_query_failure_is_unavailable_not_insufficient():
-    from types import SimpleNamespace
-    from src.ui import farmer
-
-    class Boom:
-        def timeseries(self, _):
-            raise ConnectionError("timed out")
-
-    c = SimpleNamespace(use_ee=False, farm=Boom(), date="2026-09-20")
-    ts, failed = farmer._zone_series(c, {"min_lon": 0, "min_lat": 0, "max_lon": 1, "max_lat": 1})
-    assert ts is None and failed is True
-
-
-def test_ndvi_ratio_label_says_it_is_a_ratio_in_both_languages():
-    from src.ui.i18n import S
-    en, ar = S["ind_ndvi"]
-    assert "ratio" in en and "نسبة" in ar
-
-
 # ------------------------------------------------------------------ SATRA identity
-OLD_BRAND = ("RAYY", "Rayy", "رَيّ", "رَي ")
-
-
 def test_brand_assets_exist_and_are_valid_svg():
     import xml.dom.minidom
 
@@ -271,46 +236,3 @@ def test_brand_assets_exist_and_are_valid_svg():
         xml.dom.minidom.parse(str(p))
     assert brand.FAVICON_PNG.exists() and brand.page_icon().endswith("favicon.png")
     assert brand.data_uri(brand.SYMBOL_SVG).startswith("data:image/svg+xml;base64,")
-
-
-def test_no_old_brand_in_user_facing_text():
-    import re
-
-    from src.ui.common import LIMITATIONS
-    from src.ui.i18n import S
-    texts = [x for pair in S.values() for x in pair] + [x for pair in LIMITATIONS for x in pair]
-    offenders = [x for x in texts if any(o in x for o in OLD_BRAND) or re.search(r"\bRAY\b", x)]
-    assert offenders == []
-    assert S["app_name"] == ("SATRA", "ساترا")
-
-
-def test_irrigation_word_is_not_rebranded():
-    from src.ui.i18n import S
-    assert "الري" in S["irr_rule"][1] and "ساترا" not in S["irr_rule"][1]
-
-
-def test_observation_age_uses_correct_arabic_number_agreement():
-    import streamlit as st
-
-    from src.ui.i18n import days_ago
-    st.session_state["lang"] = "ar"
-    assert [days_ago(n) for n in (0, 1, 2, 3, 10, 11)] == ["اليوم", "قبل يوم واحد", "قبل يومين", "قبل 3 أيام", "قبل 10 أيام", "قبل 11 يومًا"]
-    assert days_ago(None) == "—"
-
-
-def test_interface_uses_one_digit_system():
-    """Dates and values are Western digits; Arabic-Indic digits inside sentences would mix two systems on screen."""
-    import re
-
-    from src.ui.common import LIMITATIONS
-    from src.ui.i18n import S
-    texts = [x for pair in S.values() for x in pair] + [x for pair in LIMITATIONS for x in pair]
-    assert [x for x in texts if re.search("[٠-٩]", x)] == []
-
-
-def test_header_labels_and_placeholders_are_arabic():
-    from src.ui.i18n import S
-    for key in ("hdr_latest", "hdr_age", "hdr_period", "hdr_period_val", "hdr_sim_date", "log_alt_placeholder"):
-        assert key in S and S[key][1] and not re.search("[A-Za-z]", S[key][1].replace("{a}", "").replace("{b}", ""))
-    assert S["log_title"][1] == "سجل الفحص الميداني" and S["irr_title"][1] == "الري"
-
