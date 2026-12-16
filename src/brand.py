@@ -16,10 +16,10 @@ from pathlib import Path
 
 NAME_EN = "SATRA"
 NAME_AR = "ساترا"
-DESCRIPTION_AR = "منصة ذكية لرصد الأراضي الزراعية من الفضاء"
-DESCRIPTION_EN = "An intelligent platform for monitoring agricultural land from space"
-TAGLINE_AR = "من الفضاء إلى قرار زراعي أذكى"
-TAGLINE_EN = "From Space to Smarter Agricultural Decisions"
+DESCRIPTION_AR = "رصد الغطاء النباتي وترتيب أولويات الفحص الميداني لمشاريع التشجير"
+DESCRIPTION_EN = "Vegetation monitoring and field-inspection prioritisation for afforestation projects"
+TAGLINE_AR = "عين من الفضاء لحماية الغطاء النباتي"
+TAGLINE_EN = "An eye from space to protect vegetation cover"
 
 # Design tokens (semantic status colours are paired with text and icons everywhere; colour is never the only cue)
 PALETTE = {

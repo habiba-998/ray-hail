@@ -1,15 +1,11 @@
-"""SATRA | ساترا – agricultural earth-observation decision support (Streamlit). Run with:  streamlit run app.py
+"""SATRA | ساترا - vegetation monitoring and field-inspection prioritisation for afforestation projects.
 
-Farmer-only interface. Structure:
-  * settings     – fixed defaults in the background (no technical controls are shown to the farmer)
-  * pipeline     – unchanged scientific engine (src/): Earth Engine (or local demo data when no Earth Engine
-                   project is configured) -> zone statistics -> rule-based classes -> Isolation Forest share
-  * presentation – src/ui/farmer.py (Arabic, plain language)
+Run with:  streamlit run app.py
 
-Technical details for advanced users live on the "Technical details" page (src/ui/details.py) and in README.md.
-
-Data status is always explicit (src/status.py): REAL (Earth Engine), DEMO (simulated; only when no Earth Engine
-credentials are configured) or UNAVAILABLE (retrieval failed / insufficient data -> nothing is shown, never demo data).
+app.py only wires things together: configuration -> user -> site -> analysis -> alerts -> selected page.
+  src/data_acquisition, priority, ml   satellite data and the explainable priority engine
+  src/ops, records, access, reports    alerts, tasks, inspections, verification, trial metrics, storage, roles, exports
+  src/ui/                              pages (Arabic / English)
 """
 from __future__ import annotations
 
@@ -17,10 +13,9 @@ import datetime as dt
 import json
 import logging
 import os
-import uuid
+import re
 from pathlib import Path
 
-import pandas as pd
 import streamlit as st
 
 
@@ -28,9 +23,8 @@ def _refresh_stale_project_modules() -> None:
     """Re-import src.* when the project files changed since they were loaded.
 
     After a git update, Streamlit Community Cloud can run the new app.py while still holding the previously imported
-    src.* modules in memory (e.g. a new app.py calling a translation key that the old, cached i18n module lacks →
-    KeyError). Hashing the source files and dropping src.* from sys.modules when they change guarantees that app.py
-    and its modules always come from the same version. Cheap: only file hashing on each run.
+    src.* modules in memory. Hashing the sources and dropping src.* when they change keeps app.py and its modules on the
+    same version. Cheap: only file hashing on each run.
     """
     import hashlib
     import sys
@@ -48,219 +42,290 @@ def _refresh_stale_project_modules() -> None:
 
 _refresh_stale_project_modules()
 
-from src import analysis, brand, ml, status  # noqa: E402  (imported after the stale-module refresh above)
-from src import weather as wxmod
-from src.config import AOI, AOI_PRESETS, DEFAULT_PRESET, Thresholds
-from src.preprocessing import make_zone_grid
-from src.storage import make_store
-from src.ui import farmer, styles
-from src.ui.common import Ctx, ee_connect, ee_dates, ee_samples, ee_weather, ee_zone_stats, get_demo_farm, synced_control
-from src.ui.i18n import days_ago, is_ar, ltr, t
+from src import access, brand, ops, sites, status  # noqa: E402  (imported after the stale-module refresh above)
+from src.demo_data import DemoAfforestation  # noqa: E402
+from src.labels import L  # noqa: E402
+from src.records import SQLiteRecords, make_records, table_missing  # noqa: E402
+from src.storage import make_store  # noqa: E402
+from src.ui import core, pages_eval, pages_monitor, pages_ops, styles  # noqa: E402
+from src.ui.core import Ctx, class_chip, esc, md  # noqa: E402
+from src.ui.i18n import days_ago, is_ar, ltr, tr  # noqa: E402
 
 log = logging.getLogger("satra")
-st.set_page_config(page_title=f"{brand.NAME_AR} | {brand.NAME_EN}", page_icon=brand.page_icon(), layout="wide", initial_sidebar_state="collapsed")
-DEMO_SRC, EE_SRC = "demo", "earth_engine"
-# Farmer-facing farm names (coordinates are never shown)
-FARMS = {k: f"مزرعة حائل {i + 1}" for i, k in enumerate(k for k in AOI_PRESETS if not k.startswith("Custom"))}
+st.set_page_config(page_title=f"{brand.NAME_AR} | {brand.NAME_EN}", page_icon=brand.page_icon(), layout="wide",
+                   initial_sidebar_state="collapsed")
 
-st.session_state.setdefault("lang", "ar")
-st.session_state.setdefault("crop", "unknown")
-st.session_state.setdefault("farm", DEFAULT_PRESET)
-st.session_state.setdefault("fpage", "home")
-styles.inject(rtl=is_ar())
+DEFAULTS = {"days": 150, "base": 60, "end_sel": None}
+PAGES = {  # id: (english, arabic, icon, render, group)
+    "overview": ("Executive overview", "النظرة التنفيذية", "dashboard", pages_monitor.overview, "monitor"),
+    "sites": ("Sites and projects", "المواقع والمشاريع", "location_on", pages_monitor.sites_page, "monitor"),
+    "map": ("Monitoring map", "خريطة المتابعة", "map", pages_monitor.map_page, "monitor"),
+    "analysis": ("Vegetation analysis", "تحليل الغطاء النباتي", "show_chart", pages_monitor.analysis_page, "monitor"),
+    "alerts": ("Alerts and priorities", "التنبيهات والأولويات", "notifications", pages_ops.alerts_page, "field"),
+    "tasks": ("Field tasks", "المهام الميدانية", "assignment", pages_ops.tasks_page, "field"),
+    "records": ("Inspection records", "سجلات الفحص", "fact_check", pages_ops.records_page, "field"),
+    "trial": ("Trial and impact", "التجربة والأثر", "science", pages_eval.trial_page, "results"),
+    "reports": ("Reports and exports", "التقارير والتصدير", "summarize", pages_eval.reports_page, "results"),
+    "data": ("Data and methods", "البيانات والمنهجية", "database", pages_eval.data_page, "system"),
+    "admin": ("Administration", "الإدارة والإعدادات", "settings", pages_eval.admin_page, "system"),
+}
+GROUPS = {"monitor": ("Monitoring", "المتابعة"), "field": ("Field work", "العمل الميداني"),
+          "results": ("Results", "النتائج"), "system": ("System", "النظام")}
 
 
-def _secret(name: str) -> str | None:
+# ---------------------------------------------------------------------------------------------- configuration
+def _secret(name: str):
     try:
-        return st.secrets.get(name)  # type: ignore[attr-defined]
+        return st.secrets.get(name)
     except Exception:  # noqa: BLE001 -- no secrets file is fine
         return None
 
 
-def _service_account_json() -> str | None:
-    """Earth Engine service-account key, read ONLY from the environment or Streamlit Secrets (never from the repo)."""
-    if os.environ.get("EE_SERVICE_ACCOUNT_JSON"):
-        return os.environ["EE_SERVICE_ACCOUNT_JSON"]
-    try:
-        if "ee_service_account" in st.secrets:
-            return json.dumps(dict(st.secrets["ee_service_account"]))
-    except Exception:  # noqa: BLE001
-        pass
-    return _secret("EE_SERVICE_ACCOUNT_JSON")
-
-
-def friendly_stop(detail: object) -> None:
-    """UNAVAILABLE state: log the technical cause for developers; show the user a plain, category-specific message.
-
-    The app never substitutes demo data here.
-    """
-    log.warning("SATRA data loading failed: %s", detail)
-    msg = status.FAILURE_MESSAGES_AR[status.classify_failure(detail)]
-    status_slot.markdown(status_row("unavailable", f"⛔ {t('st_unavailable')}", []), unsafe_allow_html=True)
-    st.markdown(f"<div class='databadge unavailable'>⚠️ {msg}</div>", unsafe_allow_html=True)
-    if st.button(t("btn_retry"), key="b_retry"):
-        ee_connect.clear()
-        st.cache_data.clear()
-        st.rerun()
-    st.stop()
-
-
-# ---------------------------------------------------------------------------
-# Background settings (defaults; not shown to the farmer)
-# ---------------------------------------------------------------------------
-sa_json = _service_account_json()
-project = os.environ.get("EE_PROJECT") or _secret("EE_PROJECT") or ""
-if sa_json and not project:
-    try:
-        project = json.loads(sa_json).get("project_id", "")
-    except Exception:  # noqa: BLE001
-        pass
-project = st.session_state.get("_ee_project_override", project)  # test hook only
-st.session_state.setdefault("source", EE_SRC if status.choose_source(project, sa_json) == "earth_engine" else DEMO_SRC)
-use_ee = st.session_state.source == EE_SRC
-
-preset = st.session_state.farm if st.session_state.farm in FARMS else DEFAULT_PRESET
-p = AOI_PRESETS[preset]
-lat, lon, half_km = p["lat"], p["lon"], p["half_km"]
-n_rows = n_cols = 4
-thr = Thresholds()
-today = dt.date.today()
-start, end, max_cloud = (today - dt.timedelta(days=150), today, 30) if use_ee else (None, None, None)
-
-# ---------------------------------------------------------------------------
-# Header: brand + farm picker; the data-status line is filled once the data are known
-# ---------------------------------------------------------------------------
-def status_row(chip_cls: str, chip_text: str, items: list[tuple]) -> str:
-    """Second header row: data-status chip + labelled facts (label above value), so each fact reads on its own.
-
-    Items are (label, value) or (label, value, extra_css_class); phones use the classes to merge lines (styles.py).
-    """
-    facts = "".join(f"<div class='fact {it[2] if len(it) > 2 else ''}'><span class='lbl'>{it[0]}</span>"
-                    f"<span class='val'>{it[1]}</span></div>" for it in items)
-    return f"<div class='statusbar'><span class='chip {chip_cls}'>{chip_text}</span>{facts}</div>"
-
-
-with st.container(key="header"):
-    # Row 1: brand identity (first in the DOM so it stacks on top on phones) + the farm picker as its own labelled group.
-    # In Arabic the row flows right-to-left (CSS), so the brand sits on the right and the picker on the left.
-    brand_col, farm_col = st.columns([5, 3], vertical_alignment="center", gap="medium")
-    secondary = f"<span class='brand-latin'>{brand.NAME_EN}</span>" if is_ar() else ""
-    brand_col.markdown(
-        f"<div class='brand'><img src='{brand.data_uri(brand.SYMBOL_SVG)}' alt='' width='84' height='84'>"
-        f"<div class='brand-text'><div class='brand-name' role='heading' aria-level='1'>{t('app_name')}{secondary}</div>"
-        f"<div class='brand-sub'>{t('subtitle')}</div></div></div>",
-        unsafe_allow_html=True,
-    )
-    with farm_col:
-        st.session_state.farm = preset
-        st.selectbox(t("farm"), list(FARMS), format_func=FARMS.get, key="farm")
-    # Row 2: data status (filled once the data are known)
-    status_slot = st.empty()
-
-# ---------------------------------------------------------------------------
-# Data connection
-# ---------------------------------------------------------------------------
-if use_ee:
-    ee_ok, ee_msg = ee_connect(project, sa_json)
-    if not ee_ok:
-        friendly_stop(ee_msg)
-
-aoi = AOI(lat, lon, half_km)
-bounds = tuple(round(b, 6) for b in aoi.bounds)
-zones = make_zone_grid(aoi, n_rows, n_cols)
-
-# ---------------------------------------------------------------------------
-# Scientific pipeline (unchanged)
-# ---------------------------------------------------------------------------
-meta: dict = {}
-farm = None
-try:
-    if use_ee:
-        dates = ee_dates(bounds, str(start), str(end + dt.timedelta(days=1)), max_cloud)
-    else:
-        farm = get_demo_farm(bounds)
-        dates = farm.dates
-except Exception as exc:  # noqa: BLE001
-    friendly_stop(exc)
-if not dates:
-    friendly_stop("no clear Sentinel-2 acquisition in the period")
-date = dates[-1]  # latest clear image
-prev_date = analysis.pick_previous_date(dates, date)
-
-try:
-    if use_ee:
-        zs, meta = ee_zone_stats(bounds, zones.to_dict("records"), date, prev_date)
-    else:
-        zs = farm.zone_stats(zones, date, prev_date)
-except Exception as exc:  # noqa: BLE001
-    friendly_stop(exc)
-
-scored, ref = analysis.score_zones(zs, thr)
-
-samples = pd.DataFrame()
-try:
-    samples = ee_samples(bounds, date) if use_ee else farm.pixel_samples(date)
-    pix, if_feats = ml.isolation_forest(samples)
-except Exception as exc:  # noqa: BLE001
-    log.warning("anomaly model skipped: %s", exc)
-    pix, if_feats = pd.DataFrame(), []
-share = ml.anomaly_share_by_zone(pix, zones) if not pix.empty else pd.Series(dtype=float)
-scored["anomaly_share"] = scored.zone_id.map(share)
-
-zone_ids = list(scored.zone_id)
-if st.session_state.get("zone_sel") not in zone_ids:
-    worst = scored.sort_values("score", ascending=False, na_position="last")
-    st.session_state.zone_sel = str(worst.iloc[0].zone_id)
-
-st.session_state.setdefault("session_id", uuid.uuid4().hex)
+def _earth_engine_config() -> tuple[str, str | None]:
+    """(project, service-account JSON), read ONLY from the environment or Streamlit Secrets."""
+    sa = os.environ.get("EE_SERVICE_ACCOUNT_JSON") or _secret("EE_SERVICE_ACCOUNT_JSON")
+    if not sa and _secret("ee_service_account"):
+        sa = json.dumps(dict(_secret("ee_service_account")))
+    project = os.environ.get("EE_PROJECT") or _secret("EE_PROJECT") or ""
+    if sa and not project:
+        try:
+            project = json.loads(sa).get("project_id", "")
+        except ValueError:
+            pass
+    return st.session_state.get("_ee_project_override", project), sa  # override: test hook only
 
 
 @st.cache_resource(show_spinner=False)
-def _store(cfg_key: str):
-    try:
-        cfg = {"supabase": dict(st.secrets["supabase"])} if "supabase" in st.secrets else {}
-    except Exception:  # noqa: BLE001
-        cfg = {}
-    return make_store(cfg)
+def _stores(version: str):
+    cfg = dict(_secret("supabase") or {})
+    return make_records(cfg), make_store({"supabase": cfg} if cfg else {})
 
 
-wx = wx_summary = None
-if use_ee:
-    d0 = (pd.Timestamp(date) - pd.Timedelta(days=30)).strftime("%Y-%m-%d")
-    d1 = (pd.Timestamp(date) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
-    wx = wxmod.get_weather(lat, lon, d0, d1, ee_weather)
-    wx_summary = wxmod.summarize(wx.df, date)
+# ---------------------------------------------------------------------------------------------- session state
+ss, qp = st.session_state, st.query_params
+ss.setdefault("lang", "en" if qp.get("lang") == "en" else "ar")
+ss.setdefault("page", qp.get("page") if qp.get("page") in PAGES else "overview")
+for key, val in DEFAULTS.items():
+    ss.setdefault(key, val)
+styles.inject(rtl=is_ar())
 
-ctx = Ctx(
-    crop=st.session_state.get("crop", "unknown"), store=_store("v1"), session_id=st.session_state.session_id,
-    farm_id=f"hail-{lat:.3f}-{lon:.3f}", farm_name=FARMS[preset], wx=wx, wx_summary=wx_summary,
-    use_ee=use_ee, farm=farm, bounds=bounds, zones=zones, scored=scored, ref=ref, pix=pix, samples=samples,
-    if_feats=if_feats, meta=meta, dates=dates, date=date, prev_date=prev_date, thr=thr, lat=lat, lon=lon,
-    half_km=half_km, n_rows=n_rows, n_cols=n_cols, start=start, end=end, max_cloud=max_cloud,
-)
 
-# ---------------------------------------------------------------------------
-# Farmer interface
-# ---------------------------------------------------------------------------
-if use_ee:
-    fr = status.freshness(date)
-    status_slot.markdown(status_row("real", f"🛰️ {t('st_real')}", [
-        (t("hdr_latest"), f"{ltr(date)}<span class='age-inline'> · {days_ago(fr.age_days)}</span>"),
-        (t("hdr_age"), days_ago(fr.age_days), "age-fact"),
-        (t("hdr_period"), t("hdr_period_val", a=ltr(start), b=ltr(end))),
-    ]), unsafe_allow_html=True)
-    if fr.stale:
-        st.markdown(f"<div class='databadge demo'>⚠️ {t('stale_note')}</div>", unsafe_allow_html=True)
+def _set_lang() -> None:
+    ss.lang = ss["_lang"]
+
+
+def brand_block() -> None:
+    latin = f"<span class='brand-latin'>{brand.NAME_EN}</span>" if is_ar() else ""
+    md(f"<div class='brand'><img src='{brand.data_uri(brand.SYMBOL_SVG)}' alt='' width='60' height='60'><div>"
+       f"<div class='brand-name' role='heading' aria-level='1'>{brand.NAME_AR if is_ar() else brand.NAME_EN}{latin}</div>"
+       f"<div class='brand-sub'>{brand.DESCRIPTION_AR if is_ar() else brand.DESCRIPTION_EN}</div></div></div>")
+
+
+def language_switch() -> None:
+    ss["_lang"] = ss.lang
+    st.segmented_control("اللغة / Language", ["ar", "en"], format_func={"ar": "العربية", "en": "English"}.get, key="_lang",
+                         on_change=_set_lang, required=True)
+
+
+# ---------------------------------------------------------------------------------------------- user
+def sign_in_page(users: dict) -> None:
+    with st.container(key="header"):
+        a, b = st.columns([5, 2], vertical_alignment="center")
+        with a:
+            brand_block()
+        with b:
+            language_switch()
+    with st.form("f_login", border=True):
+        core.title(tr("Sign in", "تسجيل الدخول"), tr("Use the account given to you by your organization administrator.",
+                                                     "استخدم الحساب الذي زوّدك به مدير المنظمة."))
+        name = st.text_input(tr("Username", "اسم المستخدم"), max_chars=60)
+        pw = st.text_input(tr("Password", "كلمة المرور"), type="password", max_chars=200)
+        if st.form_submit_button(tr("Sign in", "دخول"), type="primary"):
+            ss["_fails"] = ss.get("_fails", 0)
+            found = access.sign_in(users, name, pw) if ss["_fails"] < 8 else None
+            if found:
+                ss.user = found
+                st.rerun()
+            ss["_fails"] += 1
+            st.error(tr("The username or password is not correct.", "اسم المستخدم أو كلمة المرور غير صحيحة."))
+    st.stop()
+
+
+users = {str(k).lower(): dict(v) for k, v in dict(_secret("satra_users") or {}).items()}
+if users:
+    if "user" not in ss:
+        sign_in_page(users)
+    user = ss.user
 else:
-    status_slot.markdown(status_row("demo", f"⚠️ {t('st_demo')}", [(t("hdr_sim_date"), ltr(date))]), unsafe_allow_html=True)
-    st.markdown(f"<div class='databadge demo'>{t('demo_banner')}</div>", unsafe_allow_html=True)
-with st.container(key="topnav"):
-    synced_control("nav", farmer.PAGES, "fpage", farmer.nav_labels().get)
-farmer.render(ctx)
+    code = ss.get("ws") or qp.get("ws") or ""
+    ss.ws = code if re.fullmatch(r"[A-Za-z0-9_-]{12,40}", code) else access.new_workspace_code()
+    ss.setdefault("role", "manager")
+    user = access.demo_user(ss.ws, ss.role)
+    qp["ws"] = ss.ws
 
-st.markdown(
-    f"<div class='footer'><b>{brand.NAME_AR} · {brand.NAME_EN}</b> — {brand.TAGLINE_AR}<br>"
-    "منصة لدعم القرار، ونتائجها مؤشرات أولية للفحص وليست تشخيصًا نهائيًا."
-    + ("<br>الصور الفضائية: © برنامج كوبرنيكوس الأوروبي" if use_ee else "") + "</div>",
-    unsafe_allow_html=True,
-)
+project, sa_json = _earth_engine_config()
+use_ee = status.choose_source(project, sa_json) == "earth_engine"
+store, legacy = _stores("v2")
+today = dt.date.today()
+c = Ctx(store=store, user=user, memo={}, a=None, today=today, ee_ok=False, legacy_counts=None, site=None)
+
+# ---------------------------------------------------------------------------------------------- sites
+temporary = False
+try:
+    try:
+        saved = core.records(c, "site", None)
+    except Exception as exc:  # noqa: BLE001
+        if not table_missing(exc):
+            raise
+        # database configured, but the additive migration has not been approved and run yet: keep working, and say so
+        log.warning("table satra_records is missing: using temporary local storage")
+        temporary, store = True, SQLiteRecords()
+        c.store = store
+        saved = core.records(c, "site", None)
+except Exception as exc:  # noqa: BLE001 -- e.g. database configured but its table is missing
+    log.exception("record store unavailable: %s", exc)
+    md("<div class='databadge unavailable'>" + tr(
+        "The records database cannot be reached, so operational data cannot be shown or saved. An administrator should check the storage configuration.",
+        "تعذّر الوصول إلى قاعدة بيانات السجلات، لذلك لا يمكن عرض البيانات التشغيلية أو حفظها. على مسؤول النظام مراجعة إعداد التخزين.") + "</div>")
+    st.stop()
+over = {r["override_for"]: r for r in reversed(saved) if r.get("override_for")}
+every = sites.builtin_sites() + [sites.user_site(r) for r in reversed(saved) if not r.get("override_for")]
+c.sites = [{**s, **{k: over[s["id"]][k] for k in ("importance", "zones_high")}} if s["id"] in over else s
+           for s in access.visible_sites(user, every)]
+ids = [s["id"] for s in c.sites]
+wanted = ss.pop("_open_site", None) or ss.get("site_id") or qp.get("site")
+first_real = next((i for i in ids if i != sites.DEMO_ID), ids[0])
+ss.site_id = wanted if wanted in ids else first_real if use_ee else sites.DEMO_ID
+c.site = next(s for s in c.sites if s["id"] == ss.site_id)
+
+
+# ---------------------------------------------------------------------------------------------- header
+def _picker(col, label, options, state, fmt, reset=()):
+    """Select box whose value lives in st.session_state[state], so it survives a language change."""
+    k = f"_p_{state}_{ss.lang}"
+    ss[k] = ss[state]
+
+    def sync():
+        ss[state] = ss[k]
+        for r in reset:
+            ss.pop(r, None)
+
+    col.selectbox(label, options, key=k, format_func=fmt, on_change=sync)
+
+
+ar = is_ar()
+with st.container(key="header"):
+    h_brand, h_page, h_site, h_role, h_lang = st.columns([4.2, 2, 3, 2.1, 1.9], vertical_alignment="center", gap="medium")
+    with h_brand:
+        brand_block()
+    with h_page, st.container(key="page_col"):  # shown on tablets and phones only, instead of the navigation column
+        _picker(st, tr("Page", "الصفحة"), list(PAGES), "page", lambda p: PAGES[p][1 if ar else 0])
+    _picker(h_site, L("site", ar), ids, "site_id", lambda i: sites.site_name(next(s for s in c.sites if s["id"] == i), ar),
+            reset=("zone", "task_id"))
+    if user["demo"]:
+        _picker(h_role, tr("View as (demo role)", "العرض بدور (تجريبي)"), list(access.ROLES), "role", lambda r: access.ROLES[r][1 if ar else 0])
+    else:
+        h_role.caption(f"{user['name']} · {access.ROLES[user['role']][1 if ar else 0]}")
+        if h_role.button(tr("Sign out", "تسجيل الخروج"), key="b_out"):
+            for key in ("user", "site_id", "zone", "task_id"):
+                ss.pop(key, None)
+            st.rerun()
+    with h_lang:
+        language_switch()
+    status_slot = st.empty()
+qp["page"], qp["site"], qp["lang"] = ss.page, ss.site_id, ss.lang
+
+# ---------------------------------------------------------------------------------------------- analysis
+demo = c.site["kind"] == "demo"
+latest = min(today, dt.date.fromisoformat(DemoAfforestation.END)) if demo else today
+c.end = min(dt.date.fromisoformat(ss.end_sel), latest) if ss.end_sel else latest
+c.start = c.end - dt.timedelta(days=ss.days)
+error: object = None
+with st.spinner(tr("Preparing the satellite analysis…", "جارٍ تجهيز التحليل الفضائي…")):
+    if use_ee:
+        c.ee_ok, ee_msg = core.ee_connect(project, sa_json)
+    if not demo and not c.ee_ok:
+        error = ee_msg if use_ee else "credentials are not configured"
+    else:
+        try:
+            c.a = core.analyse(c.site, c.start, c.end, ss.base)
+        except Exception as exc:  # noqa: BLE001 -- shown as UNAVAILABLE, never replaced by simulated data
+            log.warning("analysis failed: %s", exc)
+            error = exc
+
+facts, stale = [], False
+if c.a is not None:
+    age = status.freshness(c.a.last_date, today)
+    stale = age.stale and not ss.end_sel
+    facts = [(tr("Latest clear image", "آخر صورة صافية"), ltr(c.a.last_date) + ("" if demo else " · " + days_ago(age.age_days)), ""),
+             (L("period", ar), f"{ltr(c.start)} – {ltr(c.end)}", "opt"), (tr("Clear dates", "تواريخ صافية"), f"{len(c.a.dates)}", "opt")]
+chip = class_chip(c.site["data_class"] if c.a is not None else "UNAVAILABLE")
+status_slot.markdown(f"<div class='statusbar'>{chip}" + "".join(
+    f"<div class='fact {x}'><span class='lbl'>{a}:</span><span class='val'>{b}</span></div>" for a, b, x in facts) + "</div>", unsafe_allow_html=True)
+
+if error is not None:
+    md(f"<div class='databadge unavailable'>{esc(core.failure_message(error))} "
+       f"{tr('No simulated values are shown in their place.', 'لا تُعرض قيم محاكاة بدلًا منها.')}</div>")
+    if st.button(tr("Try again", "إعادة المحاولة"), key="b_retry", icon=":material/refresh:"):
+        st.cache_data.clear()
+        st.rerun()
+elif demo:
+    md("<div class='databadge demo'>" + tr("Demonstration site: every value here is simulated. It is not a real place and not a result.",
+                                           "موقع توضيحي: كل القيم هنا محاكاة، وليس مكانًا حقيقيًا ولا نتيجة فعلية.") + "</div>")
+elif stale:
+    md("<div class='databadge demo'>" + tr("The latest clear image is old. Conditions may have changed since.",
+                                           "أحدث صورة صافية قديمة، وربما تغيرت الأوضاع بعدها.") + "</div>")
+
+if c.a is not None:
+    if all(ss[k] == v for k, v in DEFAULTS.items()):
+        # alerts come only from the standard analysis of the latest data, never from exploring other periods
+        try:
+            res = c.a.results
+            ops.sync_alerts(store, user["ws"], c.site, res, c.a.inside)
+            snap = next((e for e in core.records(c, "event") if e.get("action") == "analysis"), None)
+            cur = {"last_date": c.a.last_date, "high": sum(r["category"] == "HIGH" for r in res), "review": sum(r["category"] == "REVIEW" for r in res)}
+            if not snap or any(snap.get(k) != v for k, v in cur.items()):
+                store.put(user["ws"], "event", {"id": f"snap-{c.site['id']}", "action": "analysis", "actor": "system", "site_id": c.site["id"], **cur})
+            c.memo.clear()
+        except Exception as exc:  # noqa: BLE001
+            log.exception("alert sync failed: %s", exc)
+            st.warning(tr("Alerts could not be updated. The analysis below is still valid.", "تعذّر تحديث التنبيهات، وما زال التحليل أدناه صالحًا."))
+    else:
+        x, y = st.columns([5, 1], vertical_alignment="center")
+        with x:
+            md("<div class='databadge info'>" + tr("You are exploring a custom period or baseline. Alerts are not created or changed from this view.",
+                                                   "أنت تستعرض فترة أو خط أساس مخصصًا. لا تُنشأ التنبيهات ولا تتغير من هذا العرض.") + "</div>")
+        if y.button(tr("Back to latest", "العودة إلى الأحدث"), key="b_reset", width="stretch"):
+            ss.update(DEFAULTS)
+            st.rerun()
+
+if temporary:
+    md("<div class='databadge demo'>" + tr("Permanent storage is not set up yet: records entered now are temporary and are lost when the app restarts.",
+                                           "لم يُهيّأ التخزين الدائم بعد: السجلات المدخلة الآن مؤقتة وتُفقد عند إعادة تشغيل التطبيق.") + "</div>")
+
+if "_flash" in ss:
+    msg, icon = ss.pop("_flash")
+    st.success(msg, icon=icon)
+
+# ---------------------------------------------------------------------------------------------- navigation + page
+if ss.page == "admin":
+    try:
+        c.legacy_counts = legacy.counts()["observations"]
+    except Exception as exc:  # noqa: BLE001
+        log.warning("legacy log unavailable: %s", exc)
+with st.container(key="shell"):
+    nav, body = st.columns([1, 4], gap="medium")
+    with nav, st.container(key="nav"):
+        for g, names in GROUPS.items():
+            md(f"<div class='nav-group'>{names[1 if ar else 0]}</div>")
+            for pid, (en, arabic, icon, _, grp) in PAGES.items():
+                if grp == g:
+                    st.button(arabic if ar else en, key=f"nav_{pid}", icon=f":material/{icon}:", type="primary" if pid == ss.page else "tertiary",
+                              width="stretch", on_click=core.go, args=(pid,))
+    with body, st.container(key="page_body"):
+        PAGES[ss.page][3](c)
+        credit = "" if demo else tr("<br>Contains modified Copernicus Sentinel data and USGS Landsat data.",
+                                    "<br>يتضمن بيانات معدلة من Copernicus Sentinel وبيانات Landsat من USGS.")
+        md(f"<div class='footer'><b>{brand.NAME_AR} · {brand.NAME_EN}</b> · {brand.TAGLINE_AR if ar else brand.TAGLINE_EN}<br>"
+           + tr("Satellite alerts are preliminary signals for inspection, not a diagnosis. The field specialist decides.",
+                "التنبيهات الفضائية إشارات أولية للفحص وليست تشخيصًا، والقرار للمختص الميداني.") + f"{credit}</div>")

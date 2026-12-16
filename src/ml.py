@@ -69,7 +69,7 @@ def anomaly_share_by_zone(pix: pd.DataFrame, zones: pd.DataFrame, min_pixels: in
 def supervised_status() -> dict:
     """Describe whether a supervised model can be trained from real labels."""
     if not LABELS_PATH.exists():
-        return {"ready": False, "reason": f"No ground-truth file found at data/ground_truth/labels.csv."}
+        return {"ready": False, "reason": "No ground-truth file found at data/ground_truth/labels.csv."}
     df = pd.read_csv(LABELS_PATH)
     feats = [c for c in CANDIDATE_FEATURES if c in df.columns and df[c].notna().mean() > 0.8]
     if "label" not in df.columns or not feats:

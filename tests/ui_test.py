@@ -1,179 +1,310 @@
-"""Headless test of the farmer-only interface (Streamlit AppTest).
+"""Headless test of the whole application (Streamlit AppTest): pages, languages, roles, user journeys, failure and sign-in.
 
 Run from the project root:
-    python -m tests.ui_test                 # local demo data + failure path
-    python -m tests.ui_test YOUR_PROJECT_ID # additionally real Earth Engine data
+    python -m tests.ui_test                 # demonstration site, journeys A-D, failure path, sign-in
+    python -m tests.ui_test YOUR_PROJECT_ID # additionally a real Earth Engine test scene
 
-Checks: every page renders without exceptions or error boxes; no technical term and no colloquial Arabic is visible;
-there is no technical mode; Earth Engine errors are never shown to the farmer and never replaced by demo data;
-plant photography is absent everywhere; the status header (REAL / DEMO / UNAVAILABLE) is truthful; inspections are saved
-and listed in the field inspection log.
+Records go to a temporary folder; nothing outside it is written.
 """
 import os
 import re
 import sys
 import tempfile
 
-from streamlit.testing.v1 import AppTest
+os.environ["SATRA_DATA_DIR"] = tempfile.mkdtemp(prefix="satra_test_")
+os.environ.pop("EE_PROJECT", None)
 
-from src import analysis
-from src.config import AOI, AOI_PRESETS, DEFAULT_PRESET, Thresholds
-from src.demo_data import DemoFarm
-from src.preprocessing import make_zone_grid
+from streamlit.testing.v1 import AppTest  # noqa: E402
 
-FAIL = []
-PAGES = ["home", "map", "zones", "water", "log", "tech", "about"]
-TECH_TERMS = ["Google Earth Engine", "Earth Engine", "Sentinel", "Landsat", "ERA5", "NDVI", "NDRE", "NDMI", "LST",
-              "Isolation Forest", "Random Forest", "Demo mode", "DEMO", "Cloud project", "Latitude", "Longitude",
-              "AI & Method", "Fusion", "IoT", "Permission", "Technical", "earthengine", "Overview", "Analytics"]
-COLLOQUIAL = ["وش", "وين", "تشوف", "اللي", "يبي", "ليش", "ابي", "زين", "مب"]  # matched as whole words
+PAGES = "overview sites map analysis alerts tasks records trial reports data admin".split()
+FAIL, COUNT = [], [0]
 
 
-def check(cond: bool, msg: str) -> None:
+def check(cond, msg: str) -> None:
+    COUNT[0] += 1
     print(("PASS " if cond else "FAIL ") + msg)
     if not cond:
         FAIL.append(msg)
 
 
-def visible_text(at) -> str:
-    parts = [m.value for m in at.markdown if "<style" not in m.value]
-    parts += [c.value for c in at.caption] + [b.label for b in at.button] + [e.label for e in at.expander]
-    parts += [w.label for w in at.radio] + [w.label for w in at.selectbox] + [w.label for w in at.checkbox]
-    parts += [str(o) for w in at.radio for o in w.options] + [str(o) for w in at.selectbox for o in w.options]
-    parts += [x.value for x in at.info] + [x.value for x in at.warning] + [x.value for x in at.success] + [x.value for x in at.error]
-    return " ".join(parts)
+class App:
+    """One browser session. `lang` is also patched in src.ui.i18n because AppTest evaluates option labels outside the session."""
+
+    def __init__(self, ws="testworkspace1", lang="en", role="manager", site="demo-afforestation", page="overview", project="", secrets=None):
+        self.at = AppTest.from_file("../app.py", default_timeout=600)
+        for k, v in (secrets or {}).items():
+            self.at.secrets[k] = v
+        st = {"ws": ws, "lang": lang, "role": role, "site_id": site, "page": page, "_ee_project_override": project}
+        for k, v in st.items():
+            self.at.session_state[k] = v
+        self.lang = lang
+        self.run()
+        self.run()  # the first run re-imports src.*, which drops the language patch
+
+    def run(self):
+        import src.ui.i18n as i18n
+        i18n.lang = lambda: self.lang
+        self.at.run()
+        return self
+
+    def set(self, **kw):
+        self.lang = kw.get("lang", self.lang)
+        for k, v in kw.items():
+            self.at.session_state[k] = v
+        return self.run()
+
+    def get(self, kind, label=None, key=None):
+        items = [w for w in getattr(self.at, kind) if (key is None or (w.key or "").startswith(key)) and (label is None or label in w.label)]
+        return items[0] if items else None
+
+    def click(self, label=None, key=None):
+        import src.ui.i18n as i18n
+        i18n.lang = lambda: self.lang
+        self.get("button", label, key).click().run()
+        return self
+
+    def text(self) -> str:
+        a = self.at
+        parts = [m.value for m in a.markdown if "<style" not in m.value] + [x.value for k in ("caption", "info", "warning", "success", "error") for x in getattr(a, k)]
+        parts += [w.label for k in ("button", "expander", "selectbox", "text_input", "number_input", "toggle") for w in getattr(a, k)]
+        return re.sub(r"<[^>]+>", " ", " ".join(str(p) for p in parts))
+
+    def clean(self, where):
+        check(not self.at.exception and not self.at.error, f"{where}: no exception or error box {[e.message for e in self.at.exception][:1]}{[e.value for e in self.at.error][:1]}")
 
 
-def no_errors(at, where: str) -> None:
-    check(not at.exception, f"{where}: no exceptions {[e.value for e in at.exception][:1]}")
-    check(not at.error, f"{where}: no error boxes {[e.value for e in at.error][:1]}")
+def every_page(app: App, where: str, data_chip: dict) -> None:
+    for lang in ("ar", "en"):
+        for page in PAGES:
+            app.set(lang=lang, page=page)
+            app.clean(f"{where} {lang}/{page}")
+            txt = app.text()
+            check(data_chip[lang] in txt, f"{where} {lang}/{page}: data class is visible")
+            body = re.sub(r"اللغة / Language|العربية|ساترا", "", txt)
+            if lang == "en":
+                check(not re.search("[\u0600-\u06ff]{2,}", body), f"{where} en/{page}: no Arabic text left {re.findall('[\u0600-\u06ff]{2,}', body)[:3]}")
+            else:
+                check(not re.search("[٠-٩]", txt) and len(re.findall("[\u0600-\u06ff]+", txt)) > 40, f"{where} ar/{page}: Arabic text with one digit system")
+            check(not re.search(r"\bRAYY\b|Traceback|\bnan\b|\bNone\b(?!: analysis)", txt), f"{where} {lang}/{page}: no old name, trace, nan or None {re.findall(".{25}None.{10}", txt)[:1]}")
 
 
-def new_app(source: str, project: str | None = None) -> AppTest:
-    at = AppTest.from_file("../app.py", default_timeout=600)
-    at.session_state["source"] = source
-    if project is not None:
-        at.session_state["_ee_project_override"] = project
-    at.run()
-    return at
+def journeys() -> None:
+    # A. Project manager (English): find the first zone, understand why, assign it
+    a = App(ws="journeyspace01")
+    a.clean("A start")
+    txt = a.text()
+    check("first" in txt.lower() and "fell" in txt and "since" in txt, "A: overview names the first zone and the reason")
+    a.click(key="ov_alert")
+    check(a.at.session_state["page"] == "alerts", "A: the overview opens the alert")
+    a.click("Acknowledge")
+    check("Alert acknowledged." in a.text() and "Acknowledged" in a.text(), "A: alert acknowledged")
+    a.get("text_input", "Assign to").set_value("Inspector One")
+    a.click("Create inspection task")
+    check("Task created for zone" in a.text(), "A: alert converted to a task")
+    a.set(page="tasks")
+    check("Inspector One" in a.text() and "Assigned" in a.text() and "Satellite alert" in a.text(), "A: task lists inspector, status and origin")
+    a.set(page="reports")
+    a.clean("A reports")
+    labels = [getattr(b, "label", "") or getattr(getattr(b, "proto", None), "label", "") for b in a.at.get("download_button")]
+    check(len(labels) == 6, f"A: six downloads offered {labels}")
 
+    # B. Field inspector (Arabic): receive, start, submit; invalid form is refused
+    b = App(ws="journeyspace01", lang="ar", role="inspector", page="tasks")
+    b.clean("B start")
+    check("Inspector One" in b.text(), "B: the task survives into another session")
+    check(b.get("button", "إنشاء مهمة الفحص") is None and b.get("expander", "الإسناد أو تغيير الحالة") is None, "B: an inspector cannot create or reassign tasks")
+    b.click("بدء الفحص")
+    check("نموذج الفحص" in b.text(), "B: the inspection form opens")
+    b.click("إرسال الفحص")
+    check(any("لم يُحفظ" in e.value and "حالة الغطاء النباتي" in e.value for e in b.at.error), "B: an incomplete form is refused and names the missing fields")
+    import datetime as dt
+    b.get("time_input", "وقت البداية").set_value(dt.time(0, 0))
+    b.get("time_input", "وقت النهاية").set_value(dt.time(0, 40))
+    b.get("selectbox", "حالة الغطاء النباتي").set_value("partly_affected")
+    b.get("selectbox", "النتيجة الميدانية").set_value("problem")
+    b.get("text_area", "الملاحظات الميدانية").set_value("خط تنقيط مسدود في الجهة الشمالية")
+    b.get("multiselect", "أسباب محتملة").set_value(["irrigation"])
+    b.click("إرسال الفحص")
+    check(b.at.session_state["page"] == "records" and "حُفظ الفحص" in b.text(), "B: inspection saved")
+    check("خط تنقيط مسدود" in b.text() and "مبدئي" in b.text() and "بانتظار تحقق مختص بيئي" in b.text(), "B: the record is provisional until a specialist verifies it")
+    check(b.get("button", "حفظ القرار") is None, "B: an inspector cannot verify")
 
-def expected_demo_top() -> str:
-    p = AOI_PRESETS[DEFAULT_PRESET]
-    aoi = AOI(p["lat"], p["lon"], p["half_km"])
-    farm = DemoFarm(tuple(round(b, 6) for b in aoi.bounds))
-    d = farm.dates[-1]
-    s, _ = analysis.score_zones(farm.zone_stats(make_zone_grid(aoi, 4, 4), d, analysis.pick_previous_date(farm.dates, d)), Thresholds())
-    return str(s.sort_values("score", ascending=False).iloc[0].zone_id)
+    # C. Environmental specialist (English): study the indicators, then verify
+    s = App(ws="journeyspace01", role="specialist", page="analysis")
+    s.clean("C analysis")
+    for phrase in ("NDVI", "Baseline", "cause unknown", "does not measure soil water", "not a probability"):
+        check(phrase in s.text(), f"C: analysis shows '{phrase}'")
+    s.get("selectbox", "Satellite source").set_value("L89")
+    s.run()
+    s.clean("C Landsat temperature")
+    s.get("selectbox", "Length of period").set_value(90)
+    s.get("selectbox", "Comparison").set_value(30)
+    s.click("Apply")
+    s.clean("C custom period")
+    check("Alerts are not created or changed from this view." in s.text(), "C: a custom period does not touch alerts")
+    s.click("Back to latest")
+    s.set(page="records")
+    before = s.text()
+    s.get("selectbox", "Your own priority rating").set_value("HIGH")
+    s.get("text_input", "Specialist name").set_value("Specialist S")
+    s.click("Save decision")
+    check("Decision saved" in s.text() and "Verified by" in s.text() and "provisional" in before and "provisional" not in s.text(), "C: the specialist verifies the result")
+    s.set(page="trial")
+    check("Simulated example, not a result" in s.text() and "Target — to be validated through the proposed field trial." in s.text(), "C: simulated results are never shown as achieved targets")
+    s.set(page="alerts")
+    al = s.get("selectbox", "Status")
+    al.set_value("closed")
+    s.run()
+    check("Closed after verification" in s.text(), "C: the verified alert is closed and stays in the history")
 
-
-def run_all(at, where: str) -> None:
-    check("mode" not in at.session_state and not at.tabs, f"{where}: no technical mode / tabs")
+    # D. Evaluator (Arabic): reads everything, changes nothing
+    e = App(ws="journeyspace01", lang="ar", role="evaluator")
+    for phrase in ("من أين يبدأ الفريق الميداني", "كيف تعمل المنصة", "ما زال يحتاج إلى تحقق ميداني", "منفّذ", "ولم يُقَس بعد"):
+        check(phrase in e.text(), f"D: overview answers «{phrase}»")
+    allowed = ("nav_", "ov_", "gt_", "rec_", "mp_", "s_apply", "b_", "dl_")
     for page in PAGES:
-        at.session_state["fpage"] = page
-        at.run()
-        no_errors(at, f"{where} page {page}")
-        txt = visible_text(at)
-        tech = [w for w in TECH_TERMS if w in txt]
-        if page != "tech":  # the technical-details page is the one place where these terms belong
-            check(not tech, f"{where} page {page}: no technical terms visible {tech}")
-        check(not at.get("file_uploader") and "تصوير" not in txt and "فحص النبات" not in txt and "photo" not in txt.lower(),
-              f"{where} page {page}: no plant-photography UI or wording")
-        words = set(re.findall(r"[؀-ۿ]+", txt))
-        coll = [w for w in COLLOQUIAL if w in words] + (["فيه منطقة"] if "فيه منطقة" in txt else [])
-        check(not coll, f"{where} page {page}: no colloquial Arabic {coll}")
-        old = [w for w in ("رَيّ", "RAYY", "Rayy") if w in txt] + (["RAY"] if re.search(r"\bRAY\b", txt) else [])
-        check(not old, f"{where} page {page}: old product name not shown {old}")
-        check(any("ساترا" in m.value or "SATRA" in m.value for m in at.markdown)
-              and any("data:image/svg+xml;base64," in m.value for m in at.markdown), f"{where} page {page}: SATRA logo + name rendered")
-    # irrigation page: decision support, hedged wording, shortcut to the map
-    at.session_state["fpage"] = "water"
-    at.run()
-    txt = visible_text(at)
-    for phrase in ("حالة الري", "ماذا أفعل الآن؟", "لا تغيّر كمية الري قبل التحقق من السبب ميدانيًا.", "أولًا: نظام الري",
-                   "رابعًا: التسميد", "أولوية المناطق", "نظامًا للتحكم التلقائي في الري"):
-        check(phrase in txt, f"{where}: irrigation page shows «{phrase}»")
-    check("تم تشخيص" not in txt and not {"لتر", "لترات", "م³"} & set(re.findall(r"[؀-ۿ³م]+", txt)), f"{where}: irrigation page gives no diagnosis or water volume")
-    btn = [b for b in at.button if b.key == "b_irr_map"]
-    if btn:
-        check("إجهاد مائي" in txt, f"{where}: possible water stress assessment shown")
-        check("الأسباب المحتملة" in txt and "اصفرار" in txt, f"{where}: possible causes + yellowing note shown")
-        check("تطور حالة المنطقة" in txt, f"{where}: time-trend section shown")
-        at.button(key="b_irr_map").click().run()
-        no_errors(at, f"{where} irrigation → map")
-        check(at.session_state["fpage"] == "map" and f" {at.session_state['zone_sel']} " in f" {btn[0].label} ",
-              f"{where}: 'show on map' opens the map with the priority area selected")
-    else:
-        check("لا توجد اليوم منطقة تحتاج إلى فحص الري" in txt, f"{where}: irrigation page states no area needs a check")
-    at.session_state["fpage"] = "home"
-    at.run()
-    check("ما الذي يحتاج إلى انتباه في مزرعتي؟" in visible_text(at), f"{where}: home question in Standard Arabic")
-    check("حالة مزرعتك اليوم" in visible_text(at), f"{where}: farm status summary shown")
-    check("بيانات غير كافية" in visible_text(at) and "إشارة غير طبيعية واضحة" in visible_text(at),
-          f"{where}: home counts the insufficient-data and no-clear-anomaly groups")
-    at.button(key="b_prio").click().run()
-    check(at.session_state["fpage"] == "zones", f"{where}: 'go to highest priority' opens the zone page")
-    txt = visible_text(at)
-    for phrase in ("لماذا ظُهرت هذه المنطقة؟", "ما رصده القمر الصناعي", "جودة البيانات", "المرجع المستخدم للمقارنة",
-                   "التفسيرات المحتملة (فرضيات وليست نتائج)", "هذه النتائج مؤشرات أولية وليست تشخيصًا نهائيًا.",
-                   "ما الذي ينبغي فحصه؟", "لا تغيّر كمية الري قبل التحقق من السبب ميدانيًا."):
-        check(phrase in txt, f"{where}: zone page shows «{phrase}»")
-    at.session_state["crop"] = "date_palm"
-    at.run()
-    check(any("سوسة النخيل الحمراء" in e.label for e in at.expander), f"{where}: crop-specific problems listed (date palm)")
-    # field inspection log (non-photographic): save a record and see it listed
-    at.session_state["fpage"] = "log"
-    at.run()
-    no_errors(at, f"{where} inspection log")
-    at.radio(key="log_cond").set_value("needs_attention")
-    at.radio(key="log_irr").set_value("yes")
-    at.multiselect(key="log_alt").set_value(["heat"])
-    at.text_area(key="log_notes").set_value("اختبار")
-    sub = [b for b in at.button if "حفظ الفحص" in str(b.label)]
-    check(bool(sub), f"{where}: inspection form available")
-    if sub:
-        sub[0].click().run()
-        no_errors(at, f"{where} save inspection")
-        check(any("تم حفظ الفحص" in x.value for x in at.success), f"{where}: inspection saved")
-        check(any("المنطقة" in e.label for e in at.expander), f"{where}: saved inspection listed in the log")
-        check("هذه سجلات قليلة" in visible_text(at) or "لا توجد سجلات قابلة للمقارنة" in visible_text(at),
-              f"{where}: validation summary does not overclaim from a single record")
-    # technical details page exists and states the honest model status
-    at.session_state["fpage"] = "tech"
-    at.run()
-    no_errors(at, f"{where} technical details")
-    check(any("Random Forest" in e.label for e in at.expander) and any("Isolation Forest" in e.label for e in at.expander),
-          f"{where}: technical page documents Isolation Forest and Random Forest status")
+        e.set(page=page)
+        e.clean(f"D {page}")
+        extra = [x.label for x in e.at.button if not (x.key or "").startswith(allowed)]
+        check(not extra, f"D {page}: no editing controls {extra}")
+
+
+def navigation_and_filters() -> None:
+    n = App(ws="navigationspace")
+    for page in PAGES:
+        n.click(key=f"nav_{page}")
+        check(n.at.session_state["page"] == page and not n.at.exception, f"navigation button opens {page}")
+    n.set(page="map")
+    for layer in ("NDVI", "NDRE", "NDMI", "LST", "priority"):
+        n.get("selectbox", "Layer").set_value(layer)
+        n.run()
+        n.clean(f"map layer {layer}")
+    n.get("toggle", "image").set_value(True)
+    n.run()
+    n.clean("map with the simulated image")
+    for z in ("A1", "B4", "D4"):
+        n.get("selectbox", "Zone").set_value(z)
+        n.run()
+        check(f"Zone {z}" in n.text() and n.at.session_state["zone"] == z, f"map details follow zone {z}")
+    n.get("multiselect", "Show categories").set_value([])
+    n.run()
+    n.clean("map with every category hidden")
+    n.set(page="alerts")
+    n.get("selectbox", "Priority").set_value("REVIEW")
+    n.run()
+    check("Alerts shown: 2" in n.text(), "alert filter by priority")
+    n.set(page="tasks")
+    n.get("button", "Load example field records").click()
+    n.run()
+    check("DEMONSTRATION" in n.text() and "Example inspector" in n.text(), "example records load and are labelled")
+    n.get("number_input", "Number of zones").set_value(2)
+    n.click("Create control tasks")
+    check("Control tasks created" in n.text() and "Control sample" in n.text(), "control sample creates tasks for unflagged zones")
+    n.set(page="trial")
+    n.get("number_input", "Minutes").set_value(50.0)
+    n.get("text_input", "How was it measured").set_value("stopwatch, test")
+    n.click("Add measurement")
+    check("Measurement added." in n.text() and "stopwatch, test" in n.text(), "trial measurement saved with its source")
+    n.set(page="sites")
+    n.get("text_input", "Site name").set_value("Bad")
+    n.get("number_input", "Latitude").set_value(60.0)
+    n.get("number_input", "Longitude").set_value(10.0)
+    n.click("Add site")
+    check(any("coordinates" in x.value for x in n.at.error), "a site outside Saudi Arabia is refused")
+    n.get("selectbox", "Site importance").set_value("high")
+    n.click("Save importance")
+    check("Priorities were recalculated" in n.text() and not n.at.exception, "site importance is saved")
+    n.set(role="admin", page="admin")
+    check("Preliminary internal estimates" in n.text() and re.search(r"\b20\b", n.text()), "admin sees the labelled internal estimate (20 sites)")
+    n.set(role="manager")
+    check("Preliminary internal estimates" not in n.text(), "other roles do not see the business estimate")
+
+
+def unavailable() -> None:
+    u = App(ws="failurespace001", site="hail-scene-1", project="satra-nonexistent-project-000")
+    for page in PAGES:
+        u.set(page=page)
+        check(not u.at.exception, f"satellite failure {page}: no exception")
+        txt = u.text()
+        check("DATA UNAVAILABLE" in txt and "No simulated values are shown in their place." in txt, f"satellite failure {page}: state is explicit")
+        check("DEMONSTRATION – simulated data" not in txt or page == "data", f"satellite failure {page}: nothing simulated is substituted")
+        check(not re.search("EEException|Traceback|nonexistent-project", txt), f"satellite failure {page}: no technical detail leaks")
+
+
+def missing_table() -> None:
+    """Supabase configured, migration not run: the app keeps working on temporary storage and says so."""
+    import http.server
+    import threading
+
+    class NotFound(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(404)
+            self.end_headers()
+
+        do_POST = do_GET
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), NotFound)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    import streamlit as st
+    st.cache_resource.clear()
+    m = App(ws="missingtable01", secrets={"supabase": {"url": f"http://127.0.0.1:{srv.server_port}", "service_key": "test"}})
+    m.clean("missing database table")
+    check("Permanent storage is not set up yet" in m.text() and "High inspection priority" in m.text(), "missing database table: the app works and warns that storage is temporary")
+    m.set(page="admin")
+    m.clean("missing database table, admin")
+    srv.shutdown()
+    st.cache_resource.clear()
+
+
+def signed_in() -> None:
+    from src.access import hash_password
+    users = {"satra_users": {
+        "lead": {"name": "Lead", "role": "manager", "org": "one", "password_hash": hash_password("test-password-1"), "sites": ["hail-scene-2"]},
+        "other": {"name": "Other", "role": "specialist", "org": "two", "password_hash": hash_password("test-password-2")}}}
+
+    def login(name, pw):
+        x = App(page="tasks", secrets=users)
+        check("Sign in" in x.text() and "Zone" not in x.text(), f"sign-in ({name}): nothing is visible before sign-in")
+        x.at.text_input[0].set_value(name)
+        x.at.text_input[1].set_value(pw)
+        x.click("Sign in")
+        return x
+
+    bad = login("lead", "wrong")
+    check(any("not correct" in e.value for e in bad.at.error), "sign-in: a wrong password is refused")
+    one = login("lead", "test-password-1")
+    check("Lead · Project manager" in one.text() and one.get("selectbox", "View as") is None, "sign-in: the role is fixed by the account")
+    opts = one.get("selectbox", "Site").options
+    check(len(opts) == 2 and any("scene 2" in o for o in opts), f"sign-in: only permitted sites are listed {opts}")
+    one.get("button", "Load example field records").click()
+    one.run()
+    check("Example inspector" in one.text(), "sign-in: organization one has records")
+    two = login("other", "test-password-2")
+    check("Example inspector" not in two.text(), "sign-in: organization two cannot see them")
+    two.click("Sign out")
+    check("Sign in" in two.text() and "Zone" not in two.text(), "sign-out returns to the sign-in page")
 
 
 def main(project: str | None) -> int:
-    os.environ["RAY_DATA_DIR"] = tempfile.mkdtemp(prefix="ray_test_")  # never touch real farmer data
-    at = new_app("demo")
-    no_errors(at, "demo start")
-    check("وضع تجريبي" in visible_text(at), "demo: DEMO banner visible")
-    check(at.session_state["fpage"] == "home", "app opens on the farmer home page")
-    top = expected_demo_top()
-    check(f"المنطقة {top}" in visible_text(at), f"demo: highest-priority zone from the pipeline shown ({top})")
-    run_all(at, "demo")
-
-    bad = new_app("earth_engine", "satra-nonexistent-project-000")
-    txt = visible_text(bad)
-    check("البيانات الحقيقية غير متاحة" in txt, "Earth Engine failure: UNAVAILABLE status shown")
-    check("وضع تجريبي" not in txt and "المحاكاة" not in txt and "حالة مزرعتك اليوم" not in txt,
-          "Earth Engine failure: demo data is NOT silently substituted")
-    check(not [w for w in TECH_TERMS if w in txt] and not bad.exception and not bad.error,
-          "Earth Engine failure: no technical error or stack trace shown")
-
+    chip = {"ar": "توضيحي – بيانات محاكاة", "en": "DEMONSTRATION – simulated data"}
+    every_page(App(ws="pagesworkspace1"), "demo", chip)
+    journeys()
+    navigation_and_filters()
+    unavailable()
+    missing_table()
+    signed_in()
     if project:
-        ee = new_app("earth_engine", project)
-        no_errors(ee, "real-data start")
-        check("بيانات فضائية حقيقية" in visible_text(ee) and "آخر ملاحظة صالحة" in visible_text(ee), "real data: REAL status and latest valid observation date shown")
-        ee.session_state["fpage"] = "map"
-        ee.run()
-        check(not ee.error and "تعذّر تحميل إحدى طبقات الخريطة" not in visible_text(ee), "real data: map image loads without error")
-        run_all(ee, "real")
-
-    print(f"\n{'ALL PASS' if not FAIL else f'{len(FAIL)} FAILURE(S)'}")
+        r = App(ws="realworkspace01", site="hail-scene-1", project=project)
+        every_page(r, "real", {"ar": "بيانات حقيقية – رصد فضائي", "en": "REAL DATA – satellite observations"})
+        r.set(lang="en", page="map")
+        r.get("toggle", "image").set_value(True)
+        r.run()
+        r.clean("real map with the Sentinel-2 image")
+        check("simulated" not in r.text().lower(), "real map: nothing simulated")
+    print(f"\n{COUNT[0]} checks, " + ("ALL PASS" if not FAIL else f"{len(FAIL)} FAILURE(S)"))
     return 1 if FAIL else 0
 
 

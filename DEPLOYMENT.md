@@ -64,12 +64,12 @@ If step 4 says key creation is disabled by an organisation policy, stop and use 
 
 Open the URL on your phone:
 
-- [ ] Header shows **"بيانات فضائية حقيقية · آخر ملاحظة صالحة: <date> (قبل N يومًا)"**
-- [ ] Home: zone counts (inspection / follow-up / no clear signal / insufficient data) and the next action
-- [ ] Map with coloured zones and the grid note; tap a zone; zone details show values, data quality, reference, trend
-- [ ] No plant-photo page or upload control anywhere
-- [ ] Technical details page: Random Forest shows "not trained"
-- [ ] If credentials are wrong the app shows the red "البيانات الحقيقية غير متاحة" status, never demo data
+- [ ] Header shows **"بيانات حقيقية – رصد فضائي"** and the latest clear image date
+- [ ] The overview names the first zone to inspect and the reason
+- [ ] Map: coloured zones, grid note, zone details; switching the language flips the layout
+- [ ] The demonstration site always shows the amber "simulated" banner
+- [ ] Data and methods: Random Forest "not trained", LSTM and CNN "not implemented"
+- [ ] If credentials are wrong the app shows the red "البيانات غير متاحة" status, never demo data
 
 The first real-data load after a restart takes roughly 30–60 s; afterwards results are cached for an hour.
 
@@ -99,7 +99,21 @@ restarts** (the app tells users so). To keep them:
    service_key = "<service_role key>"   # server-side only; never commit it
    ```
 
-4. Reboot the app.
+4. **Platform records (alerts, tasks, inspections, trial):** also run `db/migrations/2026-12_platform_records.sql`. It only adds one
+   table and changes nothing else. Run it only after the database owner approves. Until then the app works but warns that
+   records are temporary.
+5. Reboot the app.
 
 Row Level Security is enabled with no public policies, so browsers cannot read the records directly; only the app
 (server-side, with the service key) can.
+
+## Optional · Accounts and roles
+
+Without accounts the app runs in open demonstration mode: each browser link has its own workspace, and roles are only simulated.
+**Configure accounts before entering any real site.**
+
+1. Run `python tools/make_password_hash.py` on your own computer and type the password twice.
+2. Add one block per person to Streamlit Secrets, following `.streamlit/secrets.toml.example`.
+3. People with the same `org` share records. `sites` limits an account to the listed site ids.
+
+Failed sign-ins are limited per browser session only. Use long passwords; for a larger rollout use an identity provider.

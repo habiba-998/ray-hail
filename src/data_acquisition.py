@@ -393,3 +393,74 @@ def s1_zone_stats(bounds: Bounds, zones_records: list[dict], date: str, window_d
         vh_db = 10 * np.log10(vh) if vh else np.nan
         rows.append({"zone_id": p["zone_id"], "vv_db": vv_db, "vh_db": vh_db, "vh_minus_vv_db": vh_db - vv_db})
     return pd.DataFrame(rows), {"s1_date": best_day, "orbit_pass": ", ".join(passes)}
+
+
+# ---------------------------------------------------------------------------
+# Per-zone time series (used by the priority engine)
+# ---------------------------------------------------------------------------
+def _zones_fc(zones_records: list[dict]):
+    ee = _ee()
+    return ee.FeatureCollection(
+        [ee.Feature(ee.Geometry.Rectangle([z["min_lon"], z["min_lat"], z["max_lon"], z["max_lat"]]), {"zone_id": z["zone_id"]})
+         for z in zones_records])
+
+
+def _whole_zone_clear(img):
+    """Count pixels outside the image footprint as not clear, so a zone at a tile edge is not judged on a sliver."""
+    img = _ee().Image(img)
+    return img.addBands(img.select("CLEAR").unmask(0, False), overwrite=True)
+
+
+def _zone_rows(col, fc, scale: int, extra: list[str]) -> list[dict]:
+    ee = _ee()
+
+    def per_image(img):
+        keep = {"t": img.get("system:time_start"), **{e: img.get(e) for e in extra}}
+        return img.reduceRegions(collection=fc, reducer=ee.Reducer.mean(), scale=scale).map(lambda f: ee.Feature(None, f.toDictionary()).set(keep))
+
+    return [f["properties"] for f in ee.FeatureCollection(col.map(per_image)).flatten().getInfo()["features"]]
+
+
+def zone_timeseries(bounds: Bounds, zones_records: list[dict], start: str, end: str, max_cloud: int) -> pd.DataFrame:
+    """REAL Sentinel-2: mean NDVI / NDRE / NDMI per zone and acquisition, over all cloud-free pixels of the zone.
+
+    Columns: date, zone_id, NDVI, NDRE, NDMI, clear (cloud-free share 0-1), cloud (granule cloud %). When several
+    granules cover a zone on one day, the clearest ones are averaged (see best_granule).
+    """
+    cols = ["date", "zone_id", "NDVI", "NDRE", "NDMI", "clear", "cloud"]
+    frames, s, stop = [], pd.Timestamp(start), pd.Timestamp(end)
+    while s < stop:  # Earth Engine returns at most 5000 features per request: query in chunks of 90 days
+        e = min(s + pd.Timedelta(days=90), stop)
+
+        def prep(img):
+            return _whole_zone_clear(s2_prepare(img)).select(["NDVI", "NDRE", "NDMI", "CLEAR"]).set("cloud", img.get("CLOUDY_PIXEL_PERCENTAGE"))
+
+        col = _s2_collection(_rect(bounds), str(s.date()), str(e.date()), max_cloud).map(prep)
+        frames += _zone_rows(col, _zones_fc(zones_records), 20, ["cloud"])
+        s = e
+    df = pd.DataFrame(frames)
+    if df.empty or "NDVI" not in df:
+        return pd.DataFrame(columns=cols)
+    df["date"] = pd.to_datetime(df["t"], unit="ms").dt.normalize()
+    return best_granule(df.rename(columns={"CLEAR": "clear"}))[cols]
+
+
+def best_granule(df: pd.DataFrame) -> pd.DataFrame:
+    """One row per zone and day: mean of the granules that are (about) as clear as the clearest one, so the result does not
+    depend on the order of overlapping tiles. Granules that miss the zone have no value and are dropped first."""
+    df = df.dropna(subset=["clear", "NDVI"])
+    df = df[df.clear >= df.groupby(["date", "zone_id"]).clear.transform("max") - 0.05]
+    return df.groupby(["date", "zone_id"], as_index=False).mean(numeric_only=True)
+
+
+def zone_lst_timeseries(bounds: Bounds, zones_records: list[dict], start: str, end: str) -> pd.DataFrame:
+    """REAL Landsat 8/9: mean surface temperature (deg C) per zone and acquisition (zones >= 60 % clear)."""
+    ee = _ee()
+    col = (ee.ImageCollection(L8_COLLECTION).merge(ee.ImageCollection(L9_COLLECTION)).filterBounds(_rect(bounds))
+           .filterDate(start, end).filter(ee.Filter.lt("CLOUD_COVER", 60)).map(lambda i: _whole_zone_clear(landsat_lst_prepare(i))))
+    df = pd.DataFrame(_zone_rows(col, _zones_fc(zones_records), 30, []))
+    if df.empty or "LST" not in df:
+        return pd.DataFrame(columns=["date", "zone_id", "LST"])
+    df["date"] = pd.to_datetime(df["t"], unit="ms").dt.normalize()
+    df = df[df["CLEAR"] >= TS_MIN_CLEAR_FRACTION].dropna(subset=["LST"])
+    return df.groupby(["date", "zone_id"], as_index=False)["LST"].mean()

@@ -177,3 +177,70 @@ class DemoFarm:
                 rec[k] = float(np.nanmean(self.stack[k][i][m]))
             recs.append(rec)
         return pd.DataFrame(recs)
+
+
+class DemoAfforestation(DemoFarm):
+    """SIMULATED young afforestation site (sparse planting blocks on bare soil). It represents no real place.
+
+    Built-in scenario, so the workflow can be demonstrated (NOT evidence of detection skill):
+      * block around C2/C3 - sustained decline of cover and moisture since late October
+      * block around B4    - moderate decline in the last weeks
+      * D1                 - sudden drop in the newest image only (stays a "review": persistence not confirmed)
+      * A1                 - no planting
+    Same interface, spectra and index formulas as DemoFarm.
+    """
+
+    END = "2026-12-12"
+
+    def __init__(self, bounds: tuple[float, float, float, float], n: int = 160, seed: int = 11):
+        self.bounds, self.n, self.seed = bounds, n, seed
+        rng = np.random.default_rng(seed)
+        dates = pd.date_range(end=self.END, periods=40, freq="5D").delete([6, 15, 27])
+        self.dates = [d.strftime("%Y-%m-%d") for d in dates]
+        T = len(self.dates)
+        days = np.array([(d - dates[-1]).days for d in dates])  # 0 = newest image
+        yy, xx = (np.mgrid[0:n, 0:n] + 0.5) / n
+        row, col = (yy * 4).astype(int), (xx * 4).astype(int)
+
+        soil = gaussian_filter(rng.normal(0, 1, (n, n)), 6)
+        self.soil_tex = (soil / soil.std() * 0.03).astype("float32")
+        dots = gaussian_filter(rng.normal(0, 1, (n, n)), 1)
+        cover = 0.42 + 0.05 * dots / dots.std() + 0.04 * rng.normal(0, 1, (4, 4))[row, col]
+        lanes = (np.abs((yy * 8) % 1 - 0.5) > 0.46) | (np.abs((xx * 8) % 1 - 0.5) > 0.46)  # access tracks between blocks
+        cover = np.where(lanes, 0.04, cover)
+        cover[(row == 0) & (col == 0)] = 0.0
+
+        season = 1 + 0.06 * np.sin(2 * np.pi * (days + 60) / 365)
+        fc = cover[None] * season[:, None, None]
+        w = np.full((T, n, n), 0.92, dtype="float32")
+        blob = np.clip(1.25 - np.hypot((yy - 0.62) / 0.14, (xx - 0.47) / 0.24), 0, 1)
+        sev = _ramp(days.astype(float), -50, -8)
+        fc = fc * (1 - 0.62 * sev[:, None, None] * blob[None])
+        w -= (0.60 * sev[:, None, None] * blob[None]).astype("float32")
+        mild = ((row == 1) & (col == 3)).astype("float32")
+        sev = _ramp(days.astype(float), -26, 0)
+        fc = fc * (1 - 0.22 * sev[:, None, None] * mild[None])
+        w -= (0.25 * sev[:, None, None] * mild[None]).astype("float32")
+        fc[-1] *= 1 - 0.30 * ((row == 3) & (col == 0))
+        self.fc = np.clip(fc, 0, 0.95).astype("float32")
+        self.w = np.clip(w, 0.1, 1.0)
+        self.fc_eff = self.fc
+        doy = np.array([d.dayofyear for d in dates])
+        self.lst_base = 27 + 24 * np.clip(np.sin(np.pi * (doy - 40) / 290), 0, 1)
+        self.stack = {k: np.empty((T, n, n), dtype="float32") for k in ("NDVI", "NDRE", "NDMI", "LST")}
+        for i in range(T):
+            for k, v in compute_indices(self.bands(i)).items():
+                self.stack[k][i] = v
+            self.stack["LST"][i] = self._lst(i)
+
+    def zone_series(self, zones: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """(index series, LST series) per zone and date - same columns as data_acquisition.zone_timeseries."""
+        rows, lst = [], []
+        masks = {z.zone_id: self._zone_mask(z.min_lon, z.min_lat, z.max_lon, z.max_lat) for z in zones.itertuples()}
+        for i, d in enumerate(self.dates):
+            for zid, m in masks.items():
+                rows.append({"date": pd.Timestamp(d), "zone_id": zid, "clear": 1.0, "cloud": np.nan,
+                             **{k: float(self.stack[k][i][m].mean()) for k in ("NDVI", "NDRE", "NDMI")}})
+                if i % 3 == 0 or i == len(self.dates) - 1:
+                    lst.append({"date": pd.Timestamp(d), "zone_id": zid, "LST": float(self.stack["LST"][i][m].mean())})
+        return pd.DataFrame(rows), pd.DataFrame(lst)
