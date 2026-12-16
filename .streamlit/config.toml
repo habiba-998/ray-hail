@@ -7,6 +7,10 @@ textColor = "#263238"
 
 [server]
 headless = true
+maxUploadSize = 10
+
+[client]
+toolbarMode = "minimal"
 
 [browser]
 gatherUsageStats = false

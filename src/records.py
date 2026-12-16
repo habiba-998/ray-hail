@@ -1,0 +1,112 @@
+"""Persistent store for operational records (sites, alerts, tasks, inspections, trials ...).
+
+One additive table, `satra_records(id, ws, kind, payload, created_at, updated_at)`, on SQLite or Supabase. `ws` is the
+workspace (organisation or demo workspace); every query is limited to one workspace. Existing tables and the earlier
+inspection log (src/storage.py) are not touched. On Streamlit Community Cloud the SQLite file is lost on restart;
+configure [supabase] and run db/migrations/2026-12_platform_records.sql for permanent storage.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import sqlite3
+import uuid
+from contextlib import closing
+from pathlib import Path
+
+import requests
+
+from .storage import LOCAL_DIR
+
+KINDS = ("site", "alert", "task", "inspection", "photo", "trial", "measure", "event")
+PAGE = 1000
+
+
+def now() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def _stamp(kind: str, rec: dict) -> dict:
+    if kind not in KINDS:
+        raise ValueError(f"unknown record kind {kind}")
+    t = now()
+    return {**rec, "id": rec.get("id") or uuid.uuid4().hex[:12], "created_at": rec.get("created_at") or t, "updated_at": t}
+
+
+class SQLiteRecords:
+    permanent = False
+
+    def __init__(self, folder: Path | str | None = None):
+        folder = Path(folder or LOCAL_DIR)
+        folder.mkdir(parents=True, exist_ok=True)
+        self.db = folder / "ray.db"  # same file as the earlier inspection log; new table only
+        with closing(self._con()) as c, c:
+            c.execute("CREATE TABLE IF NOT EXISTS satra_records (id TEXT, ws TEXT, kind TEXT, payload TEXT, created_at TEXT, "
+                      "updated_at TEXT, PRIMARY KEY (ws, id))")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_satra_records ON satra_records(ws, kind, created_at)")
+
+    def _con(self):
+        return sqlite3.connect(self.db, timeout=10)
+
+    def put(self, ws: str, kind: str, rec: dict) -> dict:
+        rec = _stamp(kind, rec)
+        with closing(self._con()) as c, c:
+            c.execute("INSERT INTO satra_records VALUES (?,?,?,?,?,?) ON CONFLICT(ws, id) DO UPDATE SET payload=excluded.payload, "
+                      "updated_at=excluded.updated_at",
+                      (rec["id"], ws, kind, json.dumps(rec, ensure_ascii=False), rec["created_at"], rec["updated_at"]))
+        return rec
+
+    def list(self, ws: str, kind: str) -> list[dict]:
+        with closing(self._con()) as c:
+            rows = c.execute("SELECT payload FROM satra_records WHERE ws=? AND kind=? ORDER BY created_at DESC, rowid DESC", (ws, kind))
+            return [json.loads(r[0]) for r in rows]
+
+    def get(self, ws: str, rid: str) -> dict | None:
+        with closing(self._con()) as c:
+            r = c.execute("SELECT payload FROM satra_records WHERE ws=? AND id=?", (ws, rid)).fetchone()
+            return json.loads(r[0]) if r else None
+
+
+class SupabaseRecords:
+    permanent = True
+
+    def __init__(self, url: str, service_key: str):
+        self.url = url.rstrip("/") + "/rest/v1/satra_records"
+        self.h = {"apikey": service_key, "Authorization": f"Bearer {service_key}", "Content-Type": "application/json"}
+
+    def _call(self, method: str, headers: dict | None = None, **kw):
+        r = requests.request(method, self.url, timeout=20, headers={**self.h, **(headers or {})}, **kw)
+        r.raise_for_status()
+        return r.json() if r.content else []
+
+    def put(self, ws: str, kind: str, rec: dict) -> dict:
+        rec = _stamp(kind, rec)
+        self._call("POST", headers={"Prefer": "resolution=merge-duplicates"}, params={"on_conflict": "ws,id"},
+                   json={"id": rec["id"], "ws": ws, "kind": kind, "payload": rec, "created_at": rec["created_at"],
+                         "updated_at": rec["updated_at"]})
+        return rec
+
+    def list(self, ws: str, kind: str) -> list[dict]:
+        out: list[dict] = []
+        while True:  # the REST API returns at most 1000 rows per request
+            page = self._call("GET", params={"select": "payload", "ws": f"eq.{ws}", "kind": f"eq.{kind}",
+                                             "order": "created_at.desc,id", "limit": PAGE, "offset": len(out)})
+            out += [r["payload"] for r in page]
+            if len(page) < PAGE:
+                return out
+
+    def get(self, ws: str, rid: str) -> dict | None:
+        r = self._call("GET", params={"select": "payload", "ws": f"eq.{ws}", "id": f"eq.{rid}"})
+        return r[0]["payload"] if r else None
+
+
+def table_missing(exc: Exception) -> bool:
+    """True when the database answered that satra_records does not exist (the migration has not been run)."""
+    return isinstance(exc, requests.HTTPError) and exc.response is not None and exc.response.status_code == 404
+
+
+def make_records(supabase_cfg: dict | None):
+    sb = supabase_cfg or {}
+    if sb.get("url") and sb.get("service_key"):
+        return SupabaseRecords(sb["url"], sb["service_key"])
+    return SQLiteRecords()
