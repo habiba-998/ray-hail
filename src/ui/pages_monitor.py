@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from .. import ops, priority, sites
+from .. import ops, priority, sites, service
 from ..brand import PALETTE
 from ..labels import L
 from . import visuals
@@ -31,8 +31,8 @@ def need_analysis(c: Ctx) -> bool:
     """True when results exist; otherwise explain (never shows simulated values instead)."""
     if c.a is not None:
         return True
-    empty(tr("This page needs satellite results, and they are unavailable for this site and period. No substitute values are shown. Try another period, or "
-             "open the demonstration site.", "تحتاج هذه الصفحة إلى نتائج الأقمار الصناعية، وهي غير متاحة لهذا الموقع والفترة. لا تُعرض أي قيم بديلة. جرّب فترة أخرى أو افتح الموقع التوضيحي."))
+    empty(tr("This page needs satellite results, and they are unavailable for this site and period. No substitute values are shown. Try another period.",
+             "تحتاج هذه الصفحة إلى نتائج الأقمار الصناعية، وهي غير متاحة لهذا الموقع والفترة. لا تُعرض أي قيم بديلة. جرّب فترة أخرى."))
     return False
 
 
@@ -93,7 +93,8 @@ def overview(c: Ctx) -> None:
     section(tr("This site now", "الموقع الآن"))
     mins = lambda v: "—" if v is None else f"{v:.0f}" if v < 600 else f"{v / 60:.0f} h"  # noqa: E731
     real_sites = [s for s in c.sites if s["kind"] != "demo"]
-    tiles([(len(real_sites), tr("Sites with real satellite data", "مواقع ببيانات فضائية حقيقية")), (16, tr("Monitored zones at this site", "النطاقات المتابعة في الموقع")),
+    org = c.user.get("source") == "database"
+    tiles([(len(real_sites), tr("Registered sites", "المواقع المسجلة") if org else tr("Sites with real satellite data", "مواقع ببيانات فضائية حقيقية")), (16 if c.a is not None else "—", tr("Monitored zones at this site", "النطاقات المتابعة في الموقع")),
            (k["active_alerts"], L("k_active_alerts", ar), "REVIEW"), (k["high_alerts"], L("k_high_alerts", ar), "HIGH"),
            (k["pending_tasks"], L("k_pending_tasks", ar)), (k["inspections"], L("k_inspections", ar)),
            (k["awaiting_verification"], L("k_awaiting_verification", ar)), (k["confirmed"], L("k_confirmed", ar)), (k["false_positive"], L("k_false_positive", ar)), (k["missed"], L("k_missed", ar)),
@@ -115,6 +116,24 @@ def overview(c: Ctx) -> None:
         visuals.bars([(L("out_" + o, ar), sum(i["outcome"] == o for i in v), PALETTE["navy"]) for o in ops.OUTCOMES if any(i["outcome"] == o for i in v)] or [("", 0, "#fff")],
                      tr("Verified inspection results", "نتائج الفحص المتحقق منها"))
 
+    every_alert, every_task = records(c, "alert", None), records(c, "task", None)
+    named = {s["id"]: sites.site_name(s, ar) for s in c.sites}
+    left, right = st.columns(2, gap="medium")
+    with left:
+        section(tr("Recurring anomalies", "الأنماط المتكررة"))
+        again = [x for x in ops.recurring(every_alert) if x[0] in named]
+        if again:
+            table([L("site", ar), L("zone", ar), tr("Alerts", "التنبيهات"), L("last_obs", ar)], [[named[s], z, str(n), d] for s, z, n, d in again[:10]])
+        else:
+            empty(tr("No zone has been alerted more than once.", "لم يُنبَّه عن أي نطاق أكثر من مرة."))
+    with right:
+        section(tr("Pending assignments by inspector", "المهام المعلقة حسب المفتش"))
+        load = ops.workload([t for t in every_task if t["site_id"] in named], c.today.isoformat())
+        if load:
+            table([L("assignee", ar), tr("Open", "مفتوحة"), tr("Overdue", "المتأخرة")], [[n or tr("Not assigned", "غير مسندة"), str(o), str(late)] for n, o, late in load])
+        else:
+            empty(tr("No open task.", "لا توجد مهمة مفتوحة."))
+
     section(tr("Site comparison", "مقارنة المواقع"))
     snaps = {e["site_id"]: e for e in records(c, "event", None) if e.get("action") == "analysis"}
     all_a, all_i = records(c, "alert", None), records(c, "inspection", None)
@@ -127,6 +146,8 @@ def overview(c: Ctx) -> None:
                      ltr(f"{sum(x['verified'] for x in mine)} / {len(mine)}")])
     table([L("site", ar), L("data_class", ar), L("last_obs", ar), L("cat_HIGH", ar), L("cat_REVIEW", ar), L("k_active_alerts", ar), tr("Verified / inspected", "متحقق / مفحوص")], rows, raw=(0, 1, 6))
 
+    if org:  # a customer workspace shows its own operations, not the project's presentation material
+        return
     section(tr("How it works", "كيف تعمل المنصة"))
     st_txt = {"ok": ("ok", tr("Implemented", "منفّذ")), "wait": ("wait", tr("Tool ready, results need a field trial", "الأداة جاهزة والنتائج تنتظر التجربة"))}
     md("<ol class='flow'>" + "".join(f"<li><b>{esc(x[1] if ar else x[0])}</b><small>{esc(x[3] if ar else x[2])}</small><span class='chip {st_txt[x[4]][0]}'>{st_txt[x[4]][1]}</span></li>" for x in FLOW) + "</ol>")
@@ -153,8 +174,9 @@ def sites_page(c: Ctx) -> None:
         rows.append([esc(sites.site_name(s, ar)), class_chip(s["data_class"], True), esc(proj.get(s["project"], s["project"])), esc(sites.VEG_TYPES[s["veg_type"]][1 if ar else 0]),
                      loc, f"{sites.area_km2(s):.1f} km²", bnd])
     table([L("site", ar), L("data_class", ar), tr("Project", "المشروع"), tr("Vegetation type", "نوع الغطاء"), tr("Centre", "المركز"), tr("Area", "المساحة"), tr("Boundary", "الحدود")], rows, raw=(0, 1, 4))
-    note(tr("The Hail scenes are real imagery of irrigated farmland used to test the method. They are not afforestation projects, customers or partners of SATRA.",
-            "مشاهد حائل صور حقيقية لأراضٍ زراعية مروية لاختبار المنهجية، وليست مشاريع تشجير ولا عملاء أو شركاء لساترا."))
+    if any(x["kind"] == "scene" for x in c.sites):
+        note(tr("The Hail scenes are real imagery of irrigated farmland used to test the method. They are not afforestation projects, customers or partners of SATRA.",
+                "مشاهد حائل صور حقيقية لأراضٍ زراعية مروية لاختبار المنهجية، وليست مشاريع تشجير ولا عملاء أو شركاء لساترا."))
     if not can(c, "sites"):
         st.caption(tr("Your role can view sites but not change them.", "يتيح دورك عرض المواقع دون تعديلها."))
         return
@@ -168,9 +190,14 @@ def sites_page(c: Ctx) -> None:
         imp = x.selectbox(tr("Site importance", "أهمية الموقع"), opts, index=opts.index(c.site.get("importance", "normal")), format_func=lab.get)
         zh = y.multiselect(tr("Zones of high importance", "نطاقات عالية الأهمية"), list(sites.grid(c.site).zone_id), default=c.site.get("zones_high") or [], placeholder=tr("None", "لا يوجد"))
         if st.form_submit_button(tr("Save importance", "حفظ الأهمية")):
-            attempt(lambda: c.store.put(c.user["ws"], "site", {"id": "cfg-" + c.site["id"], "override_for": c.site["id"], "importance": imp, "zones_high": zh}),
+            attempt(lambda: service.put(c.store, c.user, "site", {"id": "cfg-" + c.site["id"], "override_for": c.site["id"], "importance": imp, "zones_high": zh}),
                     tr("Importance saved. Priorities were recalculated.", "حُفظت الأهمية وأُعيد حساب الأولويات."))
 
+    add_site_form(c)
+
+
+def add_site_form(c: Ctx) -> None:
+    ar = is_ar()
     section(tr("Add a site", "إضافة موقع"))
     st.caption(tr("Enter only sites you are allowed to monitor. Coordinates and boundaries are stored in this workspace and shown as user-supplied.",
                   "أدخل فقط المواقع المصرّح لك بمتابعتها. تُحفظ الإحداثيات والحدود في مساحة العمل هذه وتظهر على أنها مدخلة من المستخدم."))
@@ -196,7 +223,7 @@ def sites_page(c: Ctx) -> None:
             if errs:
                 st.error(tr("Not saved. Please check: ", "لم يُحفظ. يُرجى مراجعة: ") + field_list(errs))
             else:
-                attempt(lambda: st.session_state.update(_open_site=c.store.put(c.user["ws"], "site", rec)["id"]), tr("Site added.", "أُضيف الموقع."))
+                attempt(lambda: st.session_state.update(_open_site=service.put(c.store, c.user, "site", rec)["id"]), tr("Site added.", "أُضيف الموقع."))
 
 
 # ------------------------------------------------------------------------------------------------ 3. map

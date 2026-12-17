@@ -11,6 +11,7 @@ maxUploadSize = 10
 
 [client]
 toolbarMode = "minimal"
+showErrorDetails = "none"  # visitors never see tracebacks
 
 [browser]
 gatherUsageStats = false

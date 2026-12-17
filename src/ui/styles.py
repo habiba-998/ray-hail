@@ -55,6 +55,8 @@ td .chip, td .pill {{ white-space:nowrap; }}
 
 /* shell: navigation column + content */
 {NAV_COL} {{ flex:0 0 240px !important; width:240px !important; min-width:240px; position:sticky; top:3.6rem; align-self:flex-start; }}
+/* the content takes what the fixed-width navigation leaves; percentage widths would wrap below it on laptop screens */
+@media (min-width:1001px) {{ [data-testid="stColumn"]:has(.st-key-page_body) {{ flex:1 1 0 !important; min-width:0 !important; }} }}
 .st-key-nav {{ background:#fff; border:1px solid {LINE}; border-radius:12px; padding:10px; gap:.12rem; }}
 .nav-group {{ font-size:.8rem; font-weight:600; color:{MUTED}; padding:8px 10px 2px; }}
 .st-key-nav button {{ justify-content:flex-start !important; min-height:40px; border-radius:8px; border:0; padding:4px 10px; width:100%; }}

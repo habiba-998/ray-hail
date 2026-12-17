@@ -42,12 +42,11 @@ def _refresh_stale_project_modules() -> None:
 
 _refresh_stale_project_modules()
 
-from src import access, brand, ops, sites, status  # noqa: E402  (imported after the stale-module refresh above)
+from src import access, accounts, brand, ops, sites, status  # noqa: E402  (imported after the stale-module refresh above)
 from src.demo_data import DemoAfforestation  # noqa: E402
 from src.labels import L  # noqa: E402
 from src.records import SQLiteRecords, make_records, table_missing  # noqa: E402
-from src.storage import make_store  # noqa: E402
-from src.ui import core, pages_eval, pages_monitor, pages_ops, styles  # noqa: E402
+from src.ui import core, pages_account, pages_eval, pages_monitor, pages_ops, styles  # noqa: E402
 from src.ui.core import Ctx, class_chip, esc, md  # noqa: E402
 from src.ui.i18n import days_ago, is_ar, ltr, tr  # noqa: E402
 
@@ -66,6 +65,7 @@ PAGES = {  # id: (english, arabic, icon, render, group)
     "records": ("Inspection records", "سجلات الفحص", "fact_check", pages_ops.records_page, "field"),
     "trial": ("Trial and impact", "التجربة والأثر", "science", pages_eval.trial_page, "results"),
     "reports": ("Reports and exports", "التقارير والتصدير", "summarize", pages_eval.reports_page, "results"),
+    "org": ("Organization and users", "المنظمة والمستخدمون", "group", pages_account.organisation_page, "system"),
     "data": ("Data and methods", "البيانات والمنهجية", "database", pages_eval.data_page, "system"),
     "admin": ("Administration", "الإدارة والإعدادات", "settings", pages_eval.admin_page, "system"),
 }
@@ -97,8 +97,7 @@ def _earth_engine_config() -> tuple[str, str | None]:
 
 @st.cache_resource(show_spinner=False)
 def _stores(version: str):
-    cfg = dict(_secret("supabase") or {})
-    return make_records(cfg), make_store({"supabase": cfg} if cfg else {})
+    return make_records(dict(_secret("supabase") or {}))
 
 
 # ---------------------------------------------------------------------------------------------- session state
@@ -128,46 +127,90 @@ def language_switch() -> None:
 
 
 # ---------------------------------------------------------------------------------------------- user
-def sign_in_page(users: dict) -> None:
+IDLE_MINUTES = 30
+
+
+def header_only() -> None:
     with st.container(key="header"):
         a, b = st.columns([5, 2], vertical_alignment="center")
         with a:
             brand_block()
         with b:
             language_switch()
-    with st.form("f_login", border=True):
-        core.title(tr("Sign in", "تسجيل الدخول"), tr("Use the account given to you by your organization administrator.",
-                                                     "استخدم الحساب الذي زوّدك به مدير المنظمة."))
-        name = st.text_input(tr("Username", "اسم المستخدم"), max_chars=60)
-        pw = st.text_input(tr("Password", "كلمة المرور"), type="password", max_chars=200)
-        if st.form_submit_button(tr("Sign in", "دخول"), type="primary"):
-            ss["_fails"] = ss.get("_fails", 0)
-            found = access.sign_in(users, name, pw) if ss["_fails"] < 8 else None
-            if found:
-                ss.user = found
-                st.rerun()
-            ss["_fails"] += 1
-            st.error(tr("The username or password is not correct.", "اسم المستخدم أو كلمة المرور غير صحيحة."))
+
+
+def sign_out() -> None:
+    for key in ("user", "site_id", "zone", "task_id", "page", "_demo", "_seen"):
+        ss.pop(key, None)
+    st.rerun()
+
+
+def storage_stop(exc: Exception) -> None:
+    log.exception("record store unavailable: %s", exc)
+    md("<div class='databadge unavailable'>" + tr(
+        "The records database cannot be reached, so operational data cannot be shown or saved. An administrator should check the storage configuration.",
+        "تعذّر الوصول إلى قاعدة بيانات السجلات، لذلك لا يمكن عرض البيانات التشغيلية أو حفظها. على مسؤول النظام مراجعة إعداد التخزين.") + "</div>")
     st.stop()
 
 
+store = _stores("v3")
+settings = dict(_secret("satra") or {})
+database = str(os.environ.get("SATRA_ACCOUNTS") or settings.get("accounts") or "") == "database"
+platform = dict(_secret("satra_platform") or {})
 users = {str(k).lower(): dict(v) for k, v in dict(_secret("satra_users") or {}).items()}
-if users:
+
+if (users or database or platform) and not (database and ss.get("_demo")):
+    now = dt.datetime.now(dt.timezone.utc)
+    if "user" in ss and now - ss.get("_seen", now) > dt.timedelta(minutes=IDLE_MINUTES):
+        for key in ("user", "site_id", "zone", "task_id", "page"):
+            ss.pop(key, None)
+    ss["_seen"] = now
+    if "user" in ss and ss.user.get("source") == "database":
+        try:
+            refreshed = accounts.current(store, ss.user)  # disabled, reset or suspended: the session ends now
+        except Exception as exc:  # noqa: BLE001
+            storage_stop(exc)
+        if refreshed is None:
+            ss.pop("user")
+        else:
+            ss.user = refreshed
     if "user" not in ss:
-        sign_in_page(users)
+        header_only()
+        pages_account.sign_in_forms(store, users, platform, database=database,
+                                    registration=str(settings.get("self_registration", True)).lower() != "false")
+        st.stop()
     user = ss.user
+    if user.get("platform") or user.get("must_change"):
+        header_only()
+        if st.button(tr("Sign out", "تسجيل الخروج"), key="b_out"):
+            sign_out()
+        if user.get("platform"):
+            pages_account.platform_page(store)
+        else:
+            core.title(tr("Choose your own password", "اختر كلمة مرورك"),
+                       tr("The temporary password must be replaced before you continue.", "يجب استبدال كلمة المرور المؤقتة قبل المتابعة."))
+            pages_account.password_form(store, user)
+        st.stop()
+    user["roster"] = (accounts.members(store, user["org"]) if user.get("source") == "database" else
+                      [{"username": k, "name": v.get("name") or k, "role": v.get("role"), "active": True}
+                       for k, v in users.items() if str(v.get("org")) == user["org"]])
+    user["roster"] = [m for m in user["roster"] if m.get("active", True) or user["role"] == "admin"]
 else:
     code = ss.get("ws") or qp.get("ws") or ""
     ss.ws = code if re.fullmatch(r"[A-Za-z0-9_-]{12,40}", code) else access.new_workspace_code()
     ss.setdefault("role", "manager")
     user = access.demo_user(ss.ws, ss.role)
     qp["ws"] = ss.ws
+organisation = user.get("source") == "database"  # a registered customer workspace: never mixed with demonstration data
+if not organisation:
+    PAGES = {k: v for k, v in PAGES.items() if k != "org"}
+if ss.page not in PAGES:
+    ss.page = "overview"
 
 project, sa_json = _earth_engine_config()
 use_ee = status.choose_source(project, sa_json) == "earth_engine"
-store, legacy = _stores("v2")
 today = dt.date.today()
-c = Ctx(store=store, user=user, memo={}, a=None, today=today, ee_ok=False, legacy_counts=None, site=None)
+c = Ctx(store=store, user=user, memo={}, a=None, today=today, ee_ok=False, site=None)
 
 # ---------------------------------------------------------------------------------------------- sites
 temporary = False
@@ -175,7 +218,7 @@ try:
     try:
         saved = core.records(c, "site", None)
     except Exception as exc:  # noqa: BLE001
-        if not table_missing(exc):
+        if organisation or not table_missing(exc):
             raise
         # database configured, but the additive migration has not been approved and run yet: keep working, and say so
         log.warning("table satra_records is missing: using temporary local storage")
@@ -183,19 +226,36 @@ try:
         c.store = store
         saved = core.records(c, "site", None)
 except Exception as exc:  # noqa: BLE001 -- e.g. database configured but its table is missing
-    log.exception("record store unavailable: %s", exc)
-    md("<div class='databadge unavailable'>" + tr(
-        "The records database cannot be reached, so operational data cannot be shown or saved. An administrator should check the storage configuration.",
-        "تعذّر الوصول إلى قاعدة بيانات السجلات، لذلك لا يمكن عرض البيانات التشغيلية أو حفظها. على مسؤول النظام مراجعة إعداد التخزين.") + "</div>")
-    st.stop()
+    storage_stop(exc)
 over = {r["override_for"]: r for r in reversed(saved) if r.get("override_for")}
-every = sites.builtin_sites() + [sites.user_site(r) for r in reversed(saved) if not r.get("override_for")]
+builtin = sites.builtin_sites()
+if not user["demo"]:
+    builtin = [s for s in builtin if s["id"] in user["sites"] and s["kind"] == "scene"]
+every = builtin + [sites.user_site(r) for r in reversed(saved) if not r.get("override_for")]
 c.sites = [{**s, **{k: over[s["id"]][k] for k in ("importance", "zones_high")}} if s["id"] in over else s
            for s in access.visible_sites(user, every)]
+if not c.sites:  # a new organisation or account: the first thing to do is to add a site
+    header_only()
+    if st.button(tr("Sign out", "تسجيل الخروج"), key="b_out"):
+        sign_out()
+    if "_flash" in ss:
+        msg, icon = ss.pop("_flash")
+        st.success(msg, icon=icon)
+    core.title(tr("Welcome", "مرحبًا بك") + f" · {user.get('org_name') or user['name']}",
+               tr("Add your first monitoring site. Satellite analysis, alerts and field tasks start from it.",
+                  "أضف أول موقع للمتابعة، فمنه يبدأ التحليل الفضائي والتنبيهات ومهام الفحص."))
+    if core.can(c, "sites"):
+        pages_monitor.add_site_form(c)
+    else:
+        core.note(tr("Ask your organization administrator to add the first site.", "اطلب من مدير المنظمة إضافة أول موقع."))
+    if organisation:
+        with st.expander(tr("Organization and users", "المنظمة والمستخدمون"), icon=":material/group:"):
+            pages_account.organisation_page(c)
+    st.stop()
 ids = [s["id"] for s in c.sites]
 wanted = ss.pop("_open_site", None) or ss.get("site_id") or qp.get("site")
 first_real = next((i for i in ids if i != sites.DEMO_ID), ids[0])
-ss.site_id = wanted if wanted in ids else first_real if use_ee else sites.DEMO_ID
+ss.site_id = wanted if wanted in ids else first_real if use_ee or not user["demo"] else sites.DEMO_ID
 c.site = next(s for s in c.sites if s["id"] == ss.site_id)
 
 
@@ -227,9 +287,7 @@ with st.container(key="header"):
     else:
         h_role.caption(f"{user['name']} · {access.ROLES[user['role']][1 if ar else 0]}")
         if h_role.button(tr("Sign out", "تسجيل الخروج"), key="b_out"):
-            for key in ("user", "site_id", "zone", "task_id"):
-                ss.pop(key, None)
-            st.rerun()
+            sign_out()
     with h_lang:
         language_switch()
     status_slot = st.empty()
@@ -264,6 +322,11 @@ status_slot.markdown(f"<div class='statusbar'>{chip}" + "".join(
     f"<div class='fact {x}'><span class='lbl'>{a}:</span><span class='val'>{b}</span></div>" for a, b, x in facts) + "</div>", unsafe_allow_html=True)
 
 if error is not None:
+    try:  # keep the failure in the processing log; the page already says the data are unavailable
+        ops.record_job(store, user["ws"], c.site["id"], "failed",
+                       status.classify_failure(error) if isinstance(error, Exception) else "not configured")
+    except Exception as exc:  # noqa: BLE001
+        log.warning("processing log not written: %s", exc)
     md(f"<div class='databadge unavailable'>{esc(core.failure_message(error))} "
        f"{tr('No simulated values are shown in their place.', 'لا تُعرض قيم محاكاة بدلًا منها.')}</div>")
     if st.button(tr("Try again", "إعادة المحاولة"), key="b_retry", icon=":material/refresh:"):
@@ -282,6 +345,8 @@ if c.a is not None:
         try:
             res = c.a.results
             ops.sync_alerts(store, user["ws"], c.site, res, c.a.inside)
+            ops.record_observation(store, user["ws"], c.site, res, c.a.last_date)
+            ops.record_job(store, user["ws"], c.site["id"], "succeeded", f"{c.a.last_date} ({len(c.a.dates)})")
             snap = next((e for e in core.records(c, "event") if e.get("action") == "analysis"), None)
             cur = {"last_date": c.a.last_date, "high": sum(r["category"] == "HIGH" for r in res), "review": sum(r["category"] == "REVIEW" for r in res)}
             if not snap or any(snap.get(k) != v for k, v in cur.items()):
@@ -308,11 +373,6 @@ if "_flash" in ss:
     st.success(msg, icon=icon)
 
 # ---------------------------------------------------------------------------------------------- navigation + page
-if ss.page == "admin":
-    try:
-        c.legacy_counts = legacy.counts()["observations"]
-    except Exception as exc:  # noqa: BLE001
-        log.warning("legacy log unavailable: %s", exc)
 with st.container(key="shell"):
     nav, body = st.columns([1, 4], gap="medium")
     with nav, st.container(key="nav"):

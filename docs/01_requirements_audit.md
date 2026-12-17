@@ -55,7 +55,7 @@ Status: ✅ implemented and tested · ◐ partly · ⏳ needs people or field wo
 | 22 | Reports in PDF and Excel/CSV | MP §11 | Missing | `src/reports.py`, Arabic and English | High | Unit tests; visual check | ✅ |
 | 23 | Arabic and English on every page, RTL and LTR | MP §13 | Arabic only | All 11 pages | High | Every page × language | ✅ |
 | 24 | Data class always visible | MP §15 | Partly | Chip in the header and on every record | Critical | Every page × language | ✅ |
-| 25 | Financial estimates internal only | D2 p.10–11, MP §12 | Not shown | Administration page, labelled | Medium | Role test | ◐ open demo mode lets anyone choose the admin role |
+| 25 | Financial estimates internal only | D2 p.10–11, MP §12 | Not shown | Removed from the app on 17 December ([report](06_productization_report.md)) | Medium | `ui_test` | ✅ |
 | 26 | Keep existing records; permanent storage | MP §8, §19 | SQLite or Supabase | One additive table; old log untouched | High | `test_new_table_leaves…` | ◐ migration awaits approval |
 | 27 | Calibration by vegetation type and season | D2 p.5 | No | Vegetation type recorded, not used in the score | Medium | – | ⏳ needs labelled field data |
 | 28 | Irrigation or sensor integration, long-range forecasting | D2 p.10 (deferred) | Guidance page | Irrigation page retired; not implemented | Low | – | Deferred by D2 |

@@ -38,3 +38,6 @@ desktop.ini
 data/user_data/
 *.db
 *.sqlite
+
+# internal evidence report: lists open weaknesses, so it stays off the public repository
+docs/07_evidence_report.md

@@ -11,8 +11,9 @@ from __future__ import annotations
 import datetime as dt
 import math
 import random
+import uuid
 
-from .records import now
+from .records import Conflict, now
 
 TASK_STATUS = ("pending", "assigned", "in_progress", "completed", "follow_up", "not_verified")
 OPEN_TASK = ("pending", "assigned", "in_progress", "follow_up")
@@ -48,13 +49,52 @@ def outcome_for(finding: str, has_alert: bool) -> str:
     return "missed_issue" if finding == "problem" else "no_issue"
 
 
+def _fresh(store, ws, rec: dict) -> dict:
+    """The stored version of a record the caller read earlier; refuses to act on a copy that is out of date."""
+    cur = store.get(ws, rec["id"])
+    if cur is None or cur.get("rev") != rec.get("rev"):
+        raise OpsError("stale")
+    return cur
+
+
+def _update(store, ws, kind: str, rec: dict) -> dict:
+    try:
+        return store.update(ws, kind, rec)
+    except Conflict as exc:
+        raise OpsError("stale") from exc
+
+
 def _event(store, ws, actor, action, ref, **kw):
     store.put(ws, "event", {"actor": actor, "action": action, "ref": ref, **kw})
 
 
+# ------------------------------------------------------------------------------------------------ observations and runs
+def record_observation(store, ws, site: dict, results: list[dict], last_date: str) -> None:
+    """Keep the values each image date produced, with their provenance. Written once per site and acquisition date."""
+    num = lambda v: None if v is None or v != v else round(float(v), 4)  # noqa: E731 -- NaN is not valid JSON
+    first = results[0]
+    zones = [{"zone_id": r["zone_id"], "category": r["category"], "score": r["score"], "clear": num(r.get("clear")),
+              **{k: num(r["indicators"].get(k, {}).get("now")) for k in ("NDVI", "NDRE", "NDMI")},
+              **{f"{k}_baseline": num(r["indicators"].get(k, {}).get("baseline")) for k in ("NDVI", "NDRE", "NDMI")},
+              "baseline_from": r.get("baseline_from"), "baseline_to": r.get("baseline_to")} for r in results]
+    try:
+        store.insert(ws, "observation", {
+            "id": f"obs-{site['id']}-{last_date}", "site_id": site["id"], "acquired": last_date, "source": first.get("source"),
+            "resolution_m": first.get("resolution_m"), "processed_at": first.get("processed_at"),
+            "data_class": site["data_class"], "zones": zones})
+    except Conflict:
+        pass  # this acquisition is already stored
+
+
+def record_job(store, ws, site_id: str, status: str, detail: str = "") -> None:
+    """One line per site, day and outcome of the standard analysis."""
+    store.put(ws, "job", {"id": f"job-{site_id}-{dt.date.today().isoformat()}-{status}", "site_id": site_id, "status": status,
+                          "detail": detail[:200], "ran_at": now()})
+
+
 # ------------------------------------------------------------------------------------------------ alerts
 SNAP = ("score", "category", "components", "reasons", "declined", "persistence", "confidence", "importance", "first_date",
-        "last_date", "baseline_from", "baseline_to", "n_recent", "n_baseline")
+        "last_date", "baseline_from", "baseline_to", "n_recent", "n_baseline", "clear", "source", "resolution_m", "processed_at")
 
 
 def sync_alerts(store, ws: str, site: dict, results: list[dict], in_boundary: dict | None = None) -> list[dict]:
@@ -75,7 +115,8 @@ def sync_alerts(store, ws: str, site: dict, results: list[dict], in_boundary: di
         if flagged and cur is None:
             if last <= closed_on.get(zid, ""):
                 continue  # already inspected and closed on this very evidence
-            rec = {"site_id": site["id"], "zone_id": zid, "status": "new", "evidence": {k: r.get(k) for k in SNAP},
+            # the id comes from the evidence, so two sessions syncing at once cannot create the same alert twice
+            rec = {"id": f"al-{site['id']}-{zid}-{last}", "site_id": site["id"], "zone_id": zid, "status": "new", "evidence": {k: r.get(k) for k in SNAP},
                    "data_class": site["data_class"], "history": [point], "cleared": False}
         elif cur is not None and last > (cur["history"][-1]["date"] or ""):
             # a newer image: refresh the evidence, or note that the change is no longer visible (a person closes alerts)
@@ -84,7 +125,10 @@ def sync_alerts(store, ws: str, site: dict, results: list[dict], in_boundary: di
                 rec["evidence"] = {k: r.get(k) for k in SNAP}
         else:
             continue
-        store.put(ws, "alert", rec)
+        try:
+            (store.insert if cur is None else store.update)(ws, "alert", rec)
+        except Conflict:
+            pass  # another session wrote it first; its version stands
         changed = True
     return [a for a in store.list(ws, "alert") if a["site_id"] == site["id"]] if changed else alerts
 
@@ -92,14 +136,64 @@ def sync_alerts(store, ws: str, site: dict, results: list[dict], in_boundary: di
 def acknowledge(store, ws, alert: dict, actor: str) -> dict:
     if alert["status"] != "new":
         raise OpsError("alert_status")
-    a = store.put(ws, "alert", {**alert, "status": "acknowledged", "acknowledged_by": actor, "decided_at": now()})
+    alert = _fresh(store, ws, alert)
+    a = _update(store, ws, "alert", {**alert, "status": "acknowledged", "acknowledged_by": actor, "decided_at": now()})
     _event(store, ws, actor, "acknowledge", a["id"], zone=a["zone_id"])
     return a
 
 
+STAGES = ("new", "reviewed", "assigned", "in_progress", "awaiting_verification", "verified", "resolved", "rejected")
+
+
+def stage(alert: dict, tasks: list[dict]) -> str:
+    """Where an alert stands: New, Reviewed, Assigned, Inspection in progress, Verified, then Resolved or Rejected."""
+    if alert["status"] == "closed":
+        if alert.get("outcome") == "false_positive":
+            return "rejected"
+        return "resolved" if alert.get("resolved_at") else "verified"
+    if alert["status"] == "new":
+        return "new"
+    task = next((t for t in tasks if t["id"] == alert.get("task_id")), None)
+    if alert["status"] == "acknowledged" or task is None:
+        return "reviewed"
+    if task["status"] in ("completed", "follow_up"):
+        return "awaiting_verification"
+    return "in_progress" if task["status"] == "in_progress" else "assigned"
+
+
+def resolve(store, ws, alert: dict, actor: str, note: str) -> dict:
+    """Record what was done about a confirmed problem."""
+    alert = _fresh(store, ws, alert)
+    if alert["status"] != "closed" or alert.get("outcome") != "confirmed" or alert.get("resolved_at"):
+        raise OpsError("alert_status")
+    if len(note.strip()) < 5:
+        raise OpsError("invalid", ["action_taken"])
+    a = _update(store, ws, "alert", {**alert, "resolved_at": now(), "resolved_by": actor, "resolution": note.strip()})
+    _event(store, ws, actor, "resolve", a["id"], zone=a["zone_id"])
+    return a
+
+
+def recurring(alerts: list[dict]) -> list[tuple[str, str, int, str]]:
+    """(site, zone, number of alerts, latest observation) for zones alerted more than once."""
+    seen: dict[tuple, list] = {}
+    for a in alerts:
+        seen.setdefault((a["site_id"], a["zone_id"]), []).append(a["evidence"]["last_date"] or "")
+    return sorted(((s, z, len(d), max(d)) for (s, z), d in seen.items() if len(d) > 1), key=lambda x: (-x[2], x[0], x[1]))
+
+
+def workload(tasks: list[dict], today: str) -> list[tuple[str, int, int]]:
+    """(inspector, open tasks, of which overdue)."""
+    people: dict[str, list] = {}
+    for t in tasks:
+        if t["status"] in OPEN_TASK:
+            people.setdefault(t["assignee"], []).append(overdue(t, today))
+    return sorted(((n, len(v), sum(v)) for n, v in people.items()), key=lambda x: (-x[2], -x[1], x[0]))
+
+
 # ------------------------------------------------------------------------------------------------ tasks
 def create_task(store, ws, *, site: dict, zone_id: str, actor: str, alert: dict | None = None, assignee: str = "",
-                priority: str = "normal", due: str | None = None, instructions: str = "", origin: str = "manual") -> dict:
+                priority: str = "normal", due: str | None = None, instructions: str = "", origin: str = "manual",
+                assignee_user: str = "") -> dict:
     if priority not in PRIORITIES:
         raise OpsError("priority")
     if due and due < dt.date.today().isoformat():
@@ -109,28 +203,34 @@ def create_task(store, ws, *, site: dict, zone_id: str, actor: str, alert: dict 
     if alert and (alert["zone_id"] != zone_id or alert["site_id"] != site["id"]):
         raise OpsError("alert_zone")
     status = "assigned" if assignee.strip() else "pending"
-    t = store.put(ws, "task", {
+    tid = uuid.uuid4().hex[:12]
+    if alert:  # claim the alert first: of two simultaneous requests only one can create a task
+        alert = _fresh(store, ws, alert)
+        _update(store, ws, "alert", {**alert, "status": "tasked", "task_id": tid, "decided_at": alert.get("decided_at") or now()})
+    t = store.insert(ws, "task", {
+        "id": tid,
         "site_id": site["id"], "zone_id": zone_id, "alert_id": alert["id"] if alert else None,
-        "origin": "alert" if alert else origin, "assignee": assignee.strip(), "priority": priority, "due": due,
+        "origin": "alert" if alert else origin, "assignee": assignee.strip(), "assignee_user": assignee_user, "priority": priority, "due": due,
         "instructions": instructions.strip(), "status": status, "data_class": site["data_class"], "created_by": actor,
         "satellite_category": alert["evidence"]["category"] if alert else "NORMAL",
         "log": [{"at": now(), "by": actor, "status": status, "note": ""}]})
-    if alert:
-        store.put(ws, "alert", {**alert, "status": "tasked", "task_id": t["id"], "decided_at": alert.get("decided_at") or now()})
     _event(store, ws, actor, "create_task", t["id"], zone=zone_id)
     return t
 
 
-def set_task_status(store, ws, task: dict, status: str, actor: str, *, assignee: str | None = None, note: str = "") -> dict:
+def set_task_status(store, ws, task: dict, status: str, actor: str, *, assignee: str | None = None, note: str = "",
+                    assignee_user: str | None = None) -> dict:
+    task = _fresh(store, ws, task)
     if status not in TRANSITIONS.get(task["status"], ()):
         raise OpsError("transition")
     who = task["assignee"] if assignee is None else assignee.strip()
     if status in ("assigned", "in_progress") and not who:
         raise OpsError("assignee")
-    rec = {**task, "status": status, "assignee": who, "log": task["log"] + [{"at": now(), "by": actor, "status": status, "note": note}]}
+    rec = {**task, "status": status, "assignee": who,
+           "assignee_user": task.get("assignee_user", "") if assignee_user is None else assignee_user, "log": task["log"] + [{"at": now(), "by": actor, "status": status, "note": note}]}
     if status == "in_progress":
         rec["started_at"] = now()
-    t = store.put(ws, "task", rec)
+    t = _update(store, ws, "task", rec)
     _event(store, ws, actor, f"task_{status}", t["id"], zone=t["zone_id"])
     return t
 
@@ -140,6 +240,10 @@ def control_sample(results: list[dict], tasks: list[dict], k: int, seed: int) ->
     busy = {t["zone_id"] for t in tasks if t["status"] in OPEN_TASK}
     pool = sorted(r["zone_id"] for r in results if r["category"] == "NORMAL" and r["zone_id"] not in busy)
     return sorted(random.Random(seed).sample(pool, min(k, len(pool))))
+
+
+def overdue(task: dict, today: str) -> bool:
+    return task["status"] in OPEN_TASK and bool(task["due"]) and task["due"] < today
 
 
 # ------------------------------------------------------------------------------------------------ inspections
@@ -168,6 +272,7 @@ def validate_inspection(f: dict) -> list[str]:
 
 
 def submit_inspection(store, ws, task: dict, form: dict, actor: str) -> dict:
+    task = _fresh(store, ws, task)
     if task["status"] not in ("assigned", "in_progress", "follow_up"):
         raise OpsError("task_status")
     errs = validate_inspection(form)
@@ -175,15 +280,17 @@ def submit_inspection(store, ws, task: dict, form: dict, actor: str) -> dict:
         raise OpsError("invalid", errs)
     alert = store.get(ws, task["alert_id"]) if task.get("alert_id") else None
     secs = (dt.datetime.fromisoformat(form["ended_at"]) - dt.datetime.fromisoformat(form["started_at"])).total_seconds()
-    ins = store.put(ws, "inspection", {
-        **form, "task_id": task["id"], "alert_id": task.get("alert_id"), "site_id": task["site_id"], "zone_id": task["zone_id"],
+    status = "follow_up" if form.get("follow_up") else "completed"
+    ins_id = f"in-{task['id']}-{task.get('rev')}"
+    # move the task first: a second submission of the same visit finds it changed and writes nothing
+    _update(store, ws, "task", {**task, "status": status, "inspection_id": ins_id, "completed_at": now(),
+                                "log": task["log"] + [{"at": now(), "by": actor, "status": status, "note": ""}]})
+    ins = store.insert(ws, "inspection", {
+        **form, "id": ins_id, "task_id": task["id"], "alert_id": task.get("alert_id"), "site_id": task["site_id"], "zone_id": task["zone_id"],
         "origin": task["origin"], "satellite_category": task["satellite_category"],
         "satellite_evidence": alert["evidence"] if alert else None, "minutes": round(secs / 60, 1),
         "outcome": outcome_for(form["finding"], bool(task.get("alert_id"))), "verified": False,
         "data_class": "SIMULATED" if task["data_class"] == "SIMULATED" else "PENDING", "submitted_by": actor})
-    status = "follow_up" if form.get("follow_up") else "completed"
-    store.put(ws, "task", {**task, "status": status, "inspection_id": ins["id"], "completed_at": now(),
-                           "log": task["log"] + [{"at": now(), "by": actor, "status": status, "note": ""}]})
     _event(store, ws, actor, "inspection", ins["id"], zone=task["zone_id"])
     return ins
 
@@ -195,14 +302,15 @@ def verify(store, ws, ins: dict, *, outcome: str, specialist: str, specialist_pr
         raise OpsError("outcome")
     if not specialist.strip():
         raise OpsError("specialist")
-    out = store.put(ws, "inspection", {
+    ins = _fresh(store, ws, ins)
+    out = _update(store, ws, "inspection", {
         **ins, "outcome": outcome, "verified": True, "verified_at": now(), "verified_by": specialist.strip(),
         "specialist_priority": specialist_priority, "verification_note": note.strip(),
         "data_class": "SIMULATED" if ins["data_class"] == "SIMULATED" else "FIELD_VERIFIED"})
     alert = store.get(ws, ins["alert_id"]) if ins.get("alert_id") else None
     if alert:
         done = outcome != "inconclusive"
-        store.put(ws, "alert", {**alert, "outcome": outcome, "status": "closed" if done else alert["status"],
+        _update(store, ws, "alert", {**alert, "outcome": outcome, "status": "closed" if done else alert["status"],
                                 "closed_at": now() if done else None})
     _event(store, ws, specialist.strip(), "verify", ins["id"], zone=ins["zone_id"], outcome=outcome)
     return out
