@@ -97,6 +97,8 @@ python -m tests.core_test
 python -m tests.smoke_test
 python -m tests.ui_test [EARTH_ENGINE_PROJECT]
 python -m tests.e2e_test [EARTH_ENGINE_PROJECT]  # company registers ... verified report; real imagery with a project
+python -m tests.auth_test                     # registration, reset, roles
+python -m tests.satellite_audit EARTH_ENGINE_PROJECT   # recompute indicators from raw bands
 python -m tests.ee_check EARTH_ENGINE_PROJECT
 ```
 

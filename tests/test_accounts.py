@@ -9,7 +9,7 @@ import requests
 from src import access, accounts, ops, service
 from src.accounts import AccountError
 from src.ops import OpsError
-from src.records import Conflict, SQLiteRecords, SupabaseRecords
+from src.records import Conflict, IsolationNotConfigured, SQLiteRecords, SupabaseRecords
 
 PW = "correct-horse-battery"
 SITE = {"id": "s1", "data_class": "REAL"}
@@ -267,3 +267,24 @@ def test_recurring_zones_and_inspector_workload():
 def test_no_role_grants_platform_administration():
     assert "platform" not in access.ROLES and "admin" in access.PERMS["admin"]
     assert not any("admin" in p for r, p in access.PERMS.items() if r != "admin")
+
+
+def test_platform_reset_works_only_for_organisation_administrators(store):
+    a = org(store)
+    member(store, a, "sami", "inspector")
+    with pytest.raises(AccountError, match="forbidden"):
+        accounts.platform_reset(store, "sami")
+    temp = accounts.platform_reset(store, "boss.one")
+    assert accounts.sign_in(store, "boss.one", PW) is None and accounts.sign_in(store, "boss.one", temp)["must_change"]
+
+
+@pytest.mark.parametrize("secrets", [{}, {"anon_key": "ANON"}, {"jwt_secret": "s" * 32}])
+def test_organisation_data_is_never_fetched_with_the_key_that_bypasses_rls(monkeypatch, secrets):
+    sent = []
+    monkeypatch.setattr(requests, "request", lambda *a, **k: sent.append(k))
+    db = SupabaseRecords("https://example.invalid", "SERVICE", **secrets)
+    for act in (lambda: db.list("org-a", "site"), lambda: db.get("org-a", "x"), lambda: db.put("org-a", "site", {}),
+                lambda: db.insert("org-a", "site", {}), lambda: db.update("org-a", "site", {"id": "x", "rev": 1})):
+        with pytest.raises(IsolationNotConfigured):
+            act()
+    assert sent == []

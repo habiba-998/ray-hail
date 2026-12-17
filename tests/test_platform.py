@@ -188,7 +188,7 @@ def test_supabase_listing_reads_every_page_and_filters_by_workspace(monkeypatch)
         return Resp([{"payload": {"id": i}} for i in range(min(left, params["limit"]))])
 
     monkeypatch.setattr("src.records.requests.request", fake)
-    assert len(SupabaseRecords("https://x.invalid", "k").list("org-a", "task")) == 2300
+    assert len(SupabaseRecords("https://x.invalid", "k", "anon", "s" * 32).list("org-a", "task")) == 2300
     assert len(calls) == 3 and all(c["ws"] == "eq.org-a" and c["kind"] == "eq.task" for c in calls)
 
 

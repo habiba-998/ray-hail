@@ -34,6 +34,10 @@ class Conflict(Exception):
     """The record already exists, or somebody else changed it since it was read."""
 
 
+class IsolationNotConfigured(RuntimeError):
+    """The database could only be reached with the key that ignores row-level security."""
+
+
 def _stamp(kind: str, rec: dict) -> dict:
     if kind not in KINDS:
         raise ValueError(f"unknown record kind {kind}")
@@ -106,10 +110,13 @@ class SupabaseRecords:
         self.h = {"apikey": service_key, "Authorization": f"Bearer {service_key}", "Content-Type": "application/json"}
 
     def _auth(self, ws: str) -> dict:
-        """Organisation data goes through a one-workspace token, so the database itself refuses other tenants
-        (db/migrations/2026-12_tenant_rls.sql). Accounts and demonstration workspaces use the server key."""
-        if not (self.jwt_secret and self.anon_key and ws.startswith("org-")):
+        """Organisation data goes ONLY through a one-workspace token, so the database itself refuses other tenants
+        (db/migrations/2026-12_tenant_rls.sql). Only the accounts and demonstration workspaces use the server key,
+        which bypasses row-level security. Without the token secrets organisation data is refused, never served."""
+        if not ws.startswith("org-"):
             return self.h
+        if not (self.jwt_secret and self.anon_key):
+            raise IsolationNotConfigured("set [supabase] anon_key and jwt_secret to store organisation data")
         enc = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()  # noqa: E731
         now_s = int(time.time())
         body = ".".join(enc(json.dumps(x, separators=(",", ":")).encode()) for x in
