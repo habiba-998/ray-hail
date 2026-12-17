@@ -7,9 +7,13 @@ configure [supabase] and run db/migrations/2026-12_platform_records.sql for perm
 """
 from __future__ import annotations
 
+import base64
 import datetime as dt
+import hashlib
+import hmac
 import json
 import sqlite3
+import time
 import uuid
 from contextlib import closing
 from pathlib import Path
@@ -18,7 +22,7 @@ import requests
 
 from .storage import LOCAL_DIR
 
-KINDS = ("site", "alert", "task", "inspection", "photo", "trial", "measure", "event", "org", "user")
+KINDS = ("site", "alert", "task", "inspection", "photo", "trial", "measure", "event", "org", "user", "observation", "job")
 PAGE = 1000
 
 
@@ -96,18 +100,31 @@ class SQLiteRecords:
 class SupabaseRecords:
     permanent = True
 
-    def __init__(self, url: str, service_key: str):
+    def __init__(self, url: str, service_key: str, anon_key: str | None = None, jwt_secret: str | None = None):
+        self.anon_key, self.jwt_secret = anon_key, jwt_secret
         self.url = url.rstrip("/") + "/rest/v1/satra_records"
         self.h = {"apikey": service_key, "Authorization": f"Bearer {service_key}", "Content-Type": "application/json"}
 
-    def _call(self, method: str, headers: dict | None = None, **kw):
-        r = requests.request(method, self.url, timeout=20, headers={**self.h, **(headers or {})}, **kw)
+    def _auth(self, ws: str) -> dict:
+        """Organisation data goes through a one-workspace token, so the database itself refuses other tenants
+        (db/migrations/2026-12_tenant_rls.sql). Accounts and demonstration workspaces use the server key."""
+        if not (self.jwt_secret and self.anon_key and ws.startswith("org-")):
+            return self.h
+        enc = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()  # noqa: E731
+        now_s = int(time.time())
+        body = ".".join(enc(json.dumps(x, separators=(",", ":")).encode()) for x in
+                        ({"alg": "HS256", "typ": "JWT"}, {"role": "satra_app", "ws": ws, "iat": now_s, "exp": now_s + 120}))
+        token = body + "." + enc(hmac.new(self.jwt_secret.encode(), body.encode(), hashlib.sha256).digest())
+        return {**self.h, "apikey": self.anon_key, "Authorization": f"Bearer {token}"}
+
+    def _call(self, method: str, ws: str, headers: dict | None = None, **kw):
+        r = requests.request(method, self.url, timeout=20, headers={**self._auth(ws), **(headers or {})}, **kw)
         r.raise_for_status()
         return r.json() if r.content else []
 
     def put(self, ws: str, kind: str, rec: dict) -> dict:
         rec = _stamp(kind, rec)
-        self._call("POST", headers={"Prefer": "resolution=merge-duplicates"}, params={"on_conflict": "ws,id"},
+        self._call("POST", ws, headers={"Prefer": "resolution=merge-duplicates"}, params={"on_conflict": "ws,id"},
                    json={"id": rec["id"], "ws": ws, "kind": kind, "payload": rec, "created_at": rec["created_at"],
                          "updated_at": rec["updated_at"]})
         return rec
@@ -115,7 +132,7 @@ class SupabaseRecords:
     def insert(self, ws: str, kind: str, rec: dict) -> dict:
         rec = _stamp(kind, rec)
         try:
-            self._call("POST", json={"id": rec["id"], "ws": ws, "kind": kind, "payload": rec, "created_at": rec["created_at"],
+            self._call("POST", ws, json={"id": rec["id"], "ws": ws, "kind": kind, "payload": rec, "created_at": rec["created_at"],
                                      "updated_at": rec["updated_at"]})
         except requests.HTTPError as exc:
             if exc.response is not None and exc.response.status_code == 409:
@@ -125,7 +142,7 @@ class SupabaseRecords:
 
     def update(self, ws: str, kind: str, rec: dict) -> dict:
         seen, rec = rec.get("rev"), _stamp(kind, rec)
-        changed = self._call("PATCH", headers={"Prefer": "return=representation"},
+        changed = self._call("PATCH", ws, headers={"Prefer": "return=representation"},
                              params={"ws": f"eq.{ws}", "id": f"eq.{rec['id']}", "payload->>rev": "is.null" if seen is None else f"eq.{seen}"},
                              json={"payload": rec, "updated_at": rec["updated_at"]})
         if not changed:
@@ -135,14 +152,14 @@ class SupabaseRecords:
     def list(self, ws: str, kind: str) -> list[dict]:
         out: list[dict] = []
         while True:  # the REST API returns at most 1000 rows per request
-            page = self._call("GET", params={"select": "payload", "ws": f"eq.{ws}", "kind": f"eq.{kind}",
+            page = self._call("GET", ws, params={"select": "payload", "ws": f"eq.{ws}", "kind": f"eq.{kind}",
                                              "order": "created_at.desc,id", "limit": PAGE, "offset": len(out)})
             out += [r["payload"] for r in page]
             if len(page) < PAGE:
                 return out
 
     def get(self, ws: str, rid: str) -> dict | None:
-        r = self._call("GET", params={"select": "payload", "ws": f"eq.{ws}", "id": f"eq.{rid}"})
+        r = self._call("GET", ws, params={"select": "payload", "ws": f"eq.{ws}", "id": f"eq.{rid}"})
         return r[0]["payload"] if r else None
 
 
@@ -154,5 +171,5 @@ def table_missing(exc: Exception) -> bool:
 def make_records(supabase_cfg: dict | None):
     sb = supabase_cfg or {}
     if sb.get("url") and sb.get("service_key"):
-        return SupabaseRecords(sb["url"], sb["service_key"])
+        return SupabaseRecords(sb["url"], sb["service_key"], sb.get("anon_key"), sb.get("jwt_secret"))
     return SQLiteRecords()

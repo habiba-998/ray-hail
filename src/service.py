@@ -41,6 +41,11 @@ def acknowledge(store, user: dict, alert: dict, actor: str) -> dict:
     return ops.acknowledge(store, user["ws"], alert, actor)
 
 
+def resolve(store, user: dict, alert: dict, actor: str, note: str) -> dict:
+    _need(user, "tasks", alert["site_id"])
+    return ops.resolve(store, user["ws"], alert, actor, note)
+
+
 def create_task(store, user: dict, *, site: dict, zone_id: str, actor: str, assignee: str = "", **kw) -> dict:
     _need(user, "tasks", site["id"])
     name, username = _assignee(user, assignee)

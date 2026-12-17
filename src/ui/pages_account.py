@@ -124,6 +124,20 @@ def organisation_page(c) -> None:
        f"<div><span>{tr('Sites', 'المواقع')}</span><b>{ltr(len(c.sites))}</b></div><div><span>{tr('Users', 'المستخدمون')}</span><b>{ltr(len(me['roster']))}</b></div></div>")
     if me["role"] == "admin":
         role_name = lambda r: access.ROLES[r][1 if ar else 0]  # noqa: E731
+        info = accounts.profile(c.store, me)
+        with st.expander(tr("Company profile", "ملف المنظمة"), icon=":material/apartment:"):
+            with st.form("f_profile", border=False):
+                name = st.text_input(tr("Organization name", "اسم المنظمة"), value=info["name"], max_chars=100)
+                city = st.text_input(tr("City or region", "المدينة أو المنطقة"), value=info["city"], max_chars=80)
+                contact = st.text_input(tr("Work contact (optional)", "جهة التواصل للعمل (اختياري)"), value=info["contact"], max_chars=120)
+                if st.form_submit_button(tr("Save profile", "حفظ الملف")):
+                    try:
+                        accounts.update_profile(c.store, me, name=name, city=city, contact=contact)
+                    except AccountError as exc:
+                        _fail(exc)
+                    else:
+                        st.session_state["_flash"] = (tr("Profile saved.", "حُفظ الملف."), "✅")
+                        st.rerun()
         table([tr("Name", "الاسم"), tr("Username", "اسم المستخدم"), tr("Role", "الدور"), tr("Active", "نشط")],
               [[esc(m["name"]), ltr(m["username"]), esc(role_name(m["role"])), "✓" if m["active"] else "–"] for m in me["roster"]], raw=(0, 1, 2))
         with st.form("f_member", border=True, clear_on_submit=True):

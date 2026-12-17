@@ -168,6 +168,19 @@ def change_password(store, user: dict, old: str, new: str) -> dict:
     return session_of(_set_password(store, u, new, False), _org(store, u["org"]))
 
 
+def profile(store, user: dict) -> dict:
+    o = _org(store, user["org"])
+    return {k: o.get(k, "") for k in ("name", "city", "contact")}
+
+
+def update_profile(store, admin: dict, *, name: str, city: str, contact: str) -> None:
+    if admin["role"] != "admin" or admin["demo"]:
+        raise AccountError("forbidden")
+    if not 2 <= len(name.strip()) <= 100:
+        raise AccountError("org_name")
+    store.update(WS, "org", {**_org(store, admin["org"]), "name": name.strip(), "city": city.strip()[:80], "contact": contact.strip()[:120]})
+
+
 # ------------------------------------------------------------------------------------------------ platform administrator
 def organisations(store) -> list[dict]:
     """Names and usage counts only: the platform administrator never reads an organisation's operational records."""

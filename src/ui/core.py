@@ -180,7 +180,7 @@ FIELDS = {
     "causes": ("possible causes", "الأسباب المحتملة"), "time": ("start and end time (the end must be after the start)", "وقت البداية والنهاية (النهاية بعد البداية)"),
     "gps": ("GPS coordinates (both or none)", "إحداثيات الموقع (الاثنتان معًا أو تركهما)"), "name": ("name", "الاسم"),
     "coordinates": ("coordinates (decimal degrees, within Saudi Arabia)", "الإحداثيات (درجات عشرية داخل المملكة)"), "half_km": ("size", "المساحة"),
-    "veg_type": ("vegetation type", "نوع الغطاء النباتي"), "dates": ("start and end dates", "تاريخا البداية والنهاية"), "participants": ("participants", "المشاركون"),
+    "veg_type": ("vegetation type", "نوع الغطاء النباتي"), "action_taken": ("the action taken", "الإجراء المتخذ"), "dates": ("start and end dates", "تاريخا البداية والنهاية"), "participants": ("participants", "المشاركون"),
 }
 
 

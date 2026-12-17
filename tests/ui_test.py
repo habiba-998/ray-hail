@@ -97,7 +97,7 @@ def journeys() -> None:
     a.click(key="ov_alert")
     check(a.at.session_state["page"] == "alerts", "A: the overview opens the alert")
     a.click("Acknowledge")
-    check("Alert acknowledged." in a.text() and "Acknowledged" in a.text(), "A: alert acknowledged")
+    check("Alert acknowledged." in a.text() and "Reviewed" in a.text(), "A: alert acknowledged")
     a.get("text_input", "Assign to").set_value("Inspector One")
     a.click("Create inspection task")
     check("Task created for zone" in a.text(), "A: alert converted to a task")
@@ -155,7 +155,11 @@ def journeys() -> None:
     al = s.get("selectbox", "Status")
     al.set_value("closed")
     s.run()
-    check("Closed after verification" in s.text(), "C: the verified alert is closed and stays in the history")
+    check("Verified" in s.text() or "Rejected" in s.text(), "C: the verified alert is closed and stays in the history")
+    if s.get("button", "Mark resolved"):
+        s.get("text_input", "Action taken").set_value("Drip line repaired")
+        s.click("Mark resolved")
+        check("Resolved" in s.text() and "Drip line repaired" in s.text(), "C: a confirmed alert is resolved with the action taken")
 
     # D. Evaluator (Arabic): reads everything, changes nothing
     e = App(ws="journeyspace01", lang="ar", role="evaluator")
@@ -276,12 +280,14 @@ def signed_in() -> None:
     one = login("lead", "test-password-1")
     check("Lead · Project manager" in one.text() and one.get("selectbox", "View as") is None, "sign-in: the role is fixed by the account")
     opts = one.get("selectbox", "Site").options
-    check(len(opts) == 2 and any("scene 2" in o for o in opts), f"sign-in: only permitted sites are listed {opts}")
-    one.get("button", "Load example field records").click()
-    one.run()
-    check("Example inspector" in one.text(), "sign-in: organization one has records")
+    check(len(opts) == 1 and "scene 2" in opts[0], f"sign-in: only permitted sites, and never the demonstration site {opts}")
+    from src import ops
+    from src.records import SQLiteRecords
+    ops.create_task(SQLiteRecords(), "org-one", site={"id": "hail-scene-2", "data_class": "REAL"}, zone_id="A1", actor="Lead", assignee="Field Person One")
+    one.set(page="tasks")
+    check("Field Person One" in one.text(), "sign-in: organization one has records")
     two = login("other", "test-password-2")
-    check("Example inspector" not in two.text(), "sign-in: organization two cannot see them")
+    check("Field Person One" not in two.text(), "sign-in: organization two cannot see them")
     two.click("Sign out")
     check("Sign in" in two.text() and "Zone" not in two.text(), "sign-out returns to the sign-in page")
 

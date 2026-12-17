@@ -23,6 +23,13 @@ def _opt(prefix: str, all_label: bool = True):
     return lambda k: tr("All", "الكل") if all_label and k == "all" else L(prefix + k, is_ar())
 
 
+STAGE_TEXT = {
+    "new": ("New", "جديد"), "reviewed": ("Reviewed", "تمت مراجعته"), "assigned": ("Assigned", "مُسند"),
+    "in_progress": ("Inspection in progress", "الفحص جارٍ"), "awaiting_verification": ("Awaiting verification", "بانتظار التحقق"),
+    "verified": ("Verified", "متحقق منه"), "resolved": ("Resolved", "عولج"), "rejected": ("Rejected", "مرفوض"),
+}
+
+
 def _site_label(c: Ctx, sid: str) -> str:
     s = next((s for s in c.sites if s["id"] == sid), None)
     return sites.site_name(s, is_ar()) if s else sid
@@ -78,11 +85,12 @@ def alerts_page(c: Ctx) -> None:
     md(f"<div class='muted'>{tr('Alerts shown', 'التنبيهات المعروضة')}: {len(rows)}</div>")
     if not rows:
         empty(tr("No alert matches these filters.", "لا يوجد تنبيه يطابق عوامل التصفية."))
+    all_tasks = records(c, "task", None)
     for x in rows[:MAX_LIST]:
         ev, here = x["evidence"], x["site_id"] == c.site["id"]
         with st.container(border=True, key=f"card_al_{x['id']}"):
             md(f"<div class='zone-card {ev['category']}' style='border-top:0;border-bottom:0;border-inline-end:0;border-radius:0;padding-block:2px'><div class='top'><span class='z'>{tr('Zone', 'النطاق')} {x['zone_id']}</span>{cat_pill(ev['category'])}"
-               f"<span>{L('score', ar)} {ltr(str(ev['score']) + '/100')}</span><span class='chip wait'>{esc(L('al_' + x['status'], ar))}</span>{class_chip(x['data_class'])}</div>"
+               f"<span>{L('score', ar)} {ltr(str(ev['score']) + '/100')}</span><span class='chip wait'>{esc(tr(*STAGE_TEXT[ops.stage(x, all_tasks)]))}</span>{class_chip(x['data_class'])}</div>"
                f"<div class='s'>{rich(priority.headline({**ev, 'zone_id': x['zone_id']}, ar))}</div></div>")
             if x["cleared"] and x["status"] != "closed":
                 note(tr("The latest clear image no longer shows this change. A person decides whether to inspect anyway.", "لم تعد أحدث صورة صافية تُظهر هذا التغير. يبقى قرار الفحص لشخص مختص."))
@@ -98,6 +106,13 @@ def alerts_page(c: Ctx) -> None:
                 md(f"<div class='muted'><b>{tr('Recommended action', 'الإجراء الموصى به')}:</b> {rich(priority.action_text(ev['category'], ar))}</div>")
                 if len(x["history"]) > 1:
                     md(f"<div class='muted'><b>{tr('Score by image', 'الدرجة حسب الصورة')}:</b> " + "، ".join(f"{ltr(h['date'])}: {h['score']}" for h in x["history"][-6:]) + "</div>")
+            if x.get("resolved_at"):
+                md(f"<div class='muted'><b>{tr('Action taken', 'الإجراء المتخذ')}:</b> {rich(x['resolution'])} · {esc(x['resolved_by'])}, {ltr(x['resolved_at'][:10])}</div>")
+            elif ops.stage(x, all_tasks) == "verified" and x.get("outcome") == "confirmed" and can(c, "tasks"):
+                with st.form(f"f_res_{x['id']}", border=False):
+                    what = st.text_input(tr("Action taken on the confirmed problem", "الإجراء المتخذ حيال المشكلة المؤكدة"), max_chars=300)
+                    if st.form_submit_button(tr("Mark resolved", "تسجيل المعالجة")):
+                        attempt(lambda x=x, what=what: service.resolve(c.store, c.user, x, actor(c), what), tr("Alert resolved.", "سُجّلت معالجة التنبيه."))
             if not here:
                 st.caption(tr("Select this site in the header to act on the alert.", "اختر هذا الموقع من أعلى الصفحة لاتخاذ إجراء على التنبيه."))
             elif x["status"] in ("new", "acknowledged"):

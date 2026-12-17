@@ -228,30 +228,34 @@ try:
 except Exception as exc:  # noqa: BLE001 -- e.g. database configured but its table is missing
     storage_stop(exc)
 over = {r["override_for"]: r for r in reversed(saved) if r.get("override_for")}
-every = ([] if organisation else sites.builtin_sites()) + [sites.user_site(r) for r in reversed(saved) if not r.get("override_for")]
+builtin = sites.builtin_sites()
+if not user["demo"]:
+    builtin = [s for s in builtin if s["id"] in user["sites"] and s["kind"] == "scene"]
+every = builtin + [sites.user_site(r) for r in reversed(saved) if not r.get("override_for")]
 c.sites = [{**s, **{k: over[s["id"]][k] for k in ("importance", "zones_high")}} if s["id"] in over else s
            for s in access.visible_sites(user, every)]
-if not c.sites:  # a new organisation: the first thing to do is to add a site
+if not c.sites:  # a new organisation or account: the first thing to do is to add a site
     header_only()
     if st.button(tr("Sign out", "تسجيل الخروج"), key="b_out"):
         sign_out()
     if "_flash" in ss:
         msg, icon = ss.pop("_flash")
         st.success(msg, icon=icon)
-    core.title(tr("Welcome", "مرحبًا بك") + f" · {user['org_name']}",
+    core.title(tr("Welcome", "مرحبًا بك") + f" · {user.get('org_name') or user['name']}",
                tr("Add your first monitoring site. Satellite analysis, alerts and field tasks start from it.",
                   "أضف أول موقع للمتابعة، فمنه يبدأ التحليل الفضائي والتنبيهات ومهام الفحص."))
     if core.can(c, "sites"):
         pages_monitor.add_site_form(c)
     else:
         core.note(tr("Ask your organization administrator to add the first site.", "اطلب من مدير المنظمة إضافة أول موقع."))
-    with st.expander(tr("Organization and users", "المنظمة والمستخدمون"), icon=":material/group:"):
-        pages_account.organisation_page(c)
+    if organisation:
+        with st.expander(tr("Organization and users", "المنظمة والمستخدمون"), icon=":material/group:"):
+            pages_account.organisation_page(c)
     st.stop()
 ids = [s["id"] for s in c.sites]
 wanted = ss.pop("_open_site", None) or ss.get("site_id") or qp.get("site")
 first_real = next((i for i in ids if i != sites.DEMO_ID), ids[0])
-ss.site_id = wanted if wanted in ids else first_real if use_ee or organisation else sites.DEMO_ID
+ss.site_id = wanted if wanted in ids else first_real if use_ee or not user["demo"] else sites.DEMO_ID
 c.site = next(s for s in c.sites if s["id"] == ss.site_id)
 
 
@@ -318,6 +322,11 @@ status_slot.markdown(f"<div class='statusbar'>{chip}" + "".join(
     f"<div class='fact {x}'><span class='lbl'>{a}:</span><span class='val'>{b}</span></div>" for a, b, x in facts) + "</div>", unsafe_allow_html=True)
 
 if error is not None:
+    try:  # keep the failure in the processing log; the page already says the data are unavailable
+        ops.record_job(store, user["ws"], c.site["id"], "failed",
+                       status.classify_failure(error) if isinstance(error, Exception) else "not configured")
+    except Exception as exc:  # noqa: BLE001
+        log.warning("processing log not written: %s", exc)
     md(f"<div class='databadge unavailable'>{esc(core.failure_message(error))} "
        f"{tr('No simulated values are shown in their place.', 'لا تُعرض قيم محاكاة بدلًا منها.')}</div>")
     if st.button(tr("Try again", "إعادة المحاولة"), key="b_retry", icon=":material/refresh:"):
@@ -336,6 +345,8 @@ if c.a is not None:
         try:
             res = c.a.results
             ops.sync_alerts(store, user["ws"], c.site, res, c.a.inside)
+            ops.record_observation(store, user["ws"], c.site, res, c.a.last_date)
+            ops.record_job(store, user["ws"], c.site["id"], "succeeded", f"{c.a.last_date} ({len(c.a.dates)})")
             snap = next((e for e in core.records(c, "event") if e.get("action") == "analysis"), None)
             cur = {"last_date": c.a.last_date, "high": sum(r["category"] == "HIGH" for r in res), "review": sum(r["category"] == "REVIEW" for r in res)}
             if not snap or any(snap.get(k) != v for k, v in cur.items()):

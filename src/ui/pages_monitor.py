@@ -116,6 +116,24 @@ def overview(c: Ctx) -> None:
         visuals.bars([(L("out_" + o, ar), sum(i["outcome"] == o for i in v), PALETTE["navy"]) for o in ops.OUTCOMES if any(i["outcome"] == o for i in v)] or [("", 0, "#fff")],
                      tr("Verified inspection results", "نتائج الفحص المتحقق منها"))
 
+    every_alert, every_task = records(c, "alert", None), records(c, "task", None)
+    named = {s["id"]: sites.site_name(s, ar) for s in c.sites}
+    left, right = st.columns(2, gap="medium")
+    with left:
+        section(tr("Recurring anomalies", "الأنماط المتكررة"))
+        again = [x for x in ops.recurring(every_alert) if x[0] in named]
+        if again:
+            table([L("site", ar), L("zone", ar), tr("Alerts", "التنبيهات"), L("last_obs", ar)], [[named[s], z, str(n), d] for s, z, n, d in again[:10]])
+        else:
+            empty(tr("No zone has been alerted more than once.", "لم يُنبَّه عن أي نطاق أكثر من مرة."))
+    with right:
+        section(tr("Pending assignments by inspector", "المهام المعلقة حسب المفتش"))
+        load = ops.workload([t for t in every_task if t["site_id"] in named], c.today.isoformat())
+        if load:
+            table([L("assignee", ar), tr("Open", "مفتوحة"), tr("Overdue", "المتأخرة")], [[n or tr("Not assigned", "غير مسندة"), str(o), str(late)] for n, o, late in load])
+        else:
+            empty(tr("No open task.", "لا توجد مهمة مفتوحة."))
+
     section(tr("Site comparison", "مقارنة المواقع"))
     snaps = {e["site_id"]: e for e in records(c, "event", None) if e.get("action") == "analysis"}
     all_a, all_i = records(c, "alert", None), records(c, "inspection", None)

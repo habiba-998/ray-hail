@@ -154,9 +154,28 @@ def reports_page(c: Ctx) -> None:
 
 
 # ------------------------------------------------------------------------------------------------ 10. data
+def _stored(c: Ctx) -> None:
+    """What has actually been saved for this site."""
+    section(tr("Stored observations and processing runs", "الملاحظات المحفوظة وعمليات المعالجة"))
+    obs = sorted(records(c, "observation"), key=lambda o: o["acquired"], reverse=True)[:12]
+    jobs = sorted(records(c, "job"), key=lambda j: j["ran_at"], reverse=True)[:8]
+    if obs:
+        table([tr("Acquired", "تاريخ الالتقاط"), tr("Source", "المصدر"), tr("Processed (UTC)", "وقت المعالجة (UTC)"), tr("Zones", "النطاقات")],
+              [[o["acquired"], o["source"], o["processed_at"][:16].replace("T", " "), str(len(o["zones"]))] for o in obs])
+    else:
+        empty(tr("No observation has been stored for this site yet.", "لم تُحفظ أي ملاحظة لهذا الموقع بعد."))
+    if jobs:
+        why = {"auth": tr("Credentials or project", "الاعتماد أو المشروع"), "network": tr("Connection", "الاتصال"), "no_images": tr("No clear image", "لا توجد صورة صافية"),
+               "other": tr("Data could not be loaded", "تعذّر تحميل البيانات"), "not configured": tr("Satellite service not configured", "خدمة الأقمار الصناعية غير مهيأة")}
+        table([tr("Run (UTC)", "وقت التشغيل (UTC)"), tr("Result", "النتيجة"), tr("Latest image (clear dates), or reason", "أحدث صورة (عدد التواريخ الصافية) أو السبب")],
+              [[j["ran_at"][:16].replace("T", " "), tr("Succeeded", "نجحت") if j["status"] == "succeeded" else tr("Failed", "فشلت"),
+                why.get(j["detail"], j["detail"])] for j in jobs])
+
+
 def data_page(c: Ctx) -> None:
     ar, demo = is_ar(), c.site["kind"] == "demo"
     title(tr("Data sources and technical information", "مصادر البيانات والمعلومات التقنية"), tr("What was retrieved, how it was processed, and what it cannot tell you.", "ما الذي جُلب، وكيف عولج، وما الذي لا يمكن أن يخبرك به."))
+    _stored(c)
     section(tr("Datasets used for the selected site", "البيانات المستخدمة للموقع المحدد"))
     if c.a is None:
         table([tr("Dataset", "البيانات"), L("status", ar)], [["Sentinel-2, Landsat 8/9", class_chip("UNAVAILABLE")]], raw=(1,))
@@ -228,7 +247,7 @@ def admin_page(c: Ctx) -> None:
         return
     section(tr("Activity log", "سجل النشاط"))
     ev = [e for e in records(c, "event", None) if e["action"] != "analysis"][:20]
-    acts = {"acknowledge": tr("acknowledged an alert", "أكّد الاطلاع على تنبيه"), "create_task": tr("created a task", "أنشأ مهمة"), "inspection": tr("submitted an inspection", "أرسل فحصًا"), "verify": tr("verified a result", "تحقق من نتيجة")}
+    acts = {"acknowledge": tr("acknowledged an alert", "أكّد الاطلاع على تنبيه"), "create_task": tr("created a task", "أنشأ مهمة"), "inspection": tr("submitted an inspection", "أرسل فحصًا"), "verify": tr("verified a result", "تحقق من نتيجة"), "resolve": tr("resolved an alert", "عالج تنبيهًا")}
     if ev:
         table([tr("Time (UTC)", "الوقت (UTC)"), tr("User", "المستخدم"), tr("Action", "الإجراء"), L("zone", ar)],
               [[ltr(e["created_at"][:16].replace("T", " ")), esc(e["actor"]), esc(acts.get(e["action"]) or tr("changed task status: ", "غيّر حالة المهمة: ") + L("ts_" + e["action"].removeprefix("task_"), ar)), e.get("zone", "—")] for e in ev], raw=(0, 1, 2))

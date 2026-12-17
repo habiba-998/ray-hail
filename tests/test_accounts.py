@@ -1,5 +1,7 @@
 """Accounts, tenant isolation, authorisation, concurrent writes. Run: python -m pytest tests -q"""
+import base64
 import datetime as dt
+import json
 
 import pytest
 import requests
@@ -185,6 +187,81 @@ def test_report_period_includes_both_end_days():
     rows = [{"created_at": f"2026-12-0{d}T23:00:00+00:00"} for d in (1, 2, 3)]
     assert len(reports.in_period(rows, dt.date(2026, 12, 2), dt.date(2026, 12, 3))) == 2
     assert reports.in_period(rows, None, None) == rows and reports.in_period(rows, dt.date(2026, 12, 4), None) == []
+
+
+def test_one_organisation_cannot_act_on_anothers_records(store):
+    """Direct calls to the service layer with another organisation's record ids."""
+    a, b = org(store), org(store, "Org Two", "boss.two")
+    al = alert(store, a["ws"])
+    t = service.create_task(store, a, site=SITE, zone_id="A1", actor="x", alert=al, assignee="boss.one")
+    ins = service.submit_inspection(store, a, t, form(), "x")
+    for act in (lambda: service.acknowledge(store, b, al, "y"),
+                lambda: service.set_task_status(store, b, t, "follow_up", "y"),
+                lambda: service.submit_inspection(store, b, {**t, "status": "assigned"}, form(), "y"),
+                lambda: service.verify(store, b, ins, outcome="confirmed")):
+        with pytest.raises(OpsError, match="stale"):  # the record does not exist in the caller's workspace
+            act()
+    for kind in ("alert", "task", "inspection", "event", "photo", "site"):
+        assert store.list(b["ws"], kind) == []
+        assert all(store.get(b["ws"], r["id"]) is None for r in store.list(a["ws"], kind))
+
+
+def test_organisation_data_uses_a_one_workspace_token(monkeypatch):
+    seen = []
+
+    class Reply:
+        content = b""
+
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setattr(requests, "request", lambda method, url, **kw: seen.append(kw["headers"]) or Reply())
+    db = SupabaseRecords("https://example.invalid", "SERVICE", "ANON", "s" * 32)
+    db.list("org-a", "site")
+    db.list("_accounts", "user")
+    head, claims, _ = seen[0]["Authorization"].removeprefix("Bearer ").split(".")
+    claims = json.loads(base64.urlsafe_b64decode(claims + "=="))
+    assert seen[0]["apikey"] == "ANON" and claims["ws"] == "org-a" and claims["role"] == "satra_app"
+    assert claims["exp"] - claims["iat"] == 120 and seen[1]["Authorization"] == "Bearer SERVICE"
+
+
+def test_alert_lifecycle_from_new_to_resolved_or_rejected(store):
+    a = org(store)
+    spec = member(store, a, "noura", "specialist")
+    for zone, finding, outcome, last in (("A1", "problem", "confirmed", "verified"), ("A2", "no_problem", "false_positive", "rejected")):
+        al = alert(store, a["ws"], zone)
+        stages = []
+
+        def now_stage():
+            stages.append(ops.stage(store.get(a["ws"], al["id"]), store.list(a["ws"], "task")))
+
+        now_stage()
+        al = service.acknowledge(store, a, al, "Boss")
+        now_stage()
+        t = service.create_task(store, a, site=SITE, zone_id=zone, actor="Boss", alert=al, assignee="boss.one")
+        now_stage()
+        t = service.set_task_status(store, a, t, "in_progress", "Boss")
+        now_stage()
+        ins = service.submit_inspection(store, a, t, form(finding=finding), "Boss")
+        now_stage()
+        service.verify(store, spec, ins, outcome=outcome)
+        now_stage()
+        assert stages == ["new", "reviewed", "assigned", "in_progress", "awaiting_verification", last]
+    done = next(x for x in store.list(a["ws"], "alert") if x["zone_id"] == "A1")
+    with pytest.raises(OpsError, match="invalid"):
+        service.resolve(store, a, done, "Boss", "  ")
+    done = service.resolve(store, a, done, "Boss", "Drip line replaced")
+    assert ops.stage(done, []) == "resolved"
+    rejected = next(x for x in store.list(a["ws"], "alert") if x["zone_id"] == "A2")
+    with pytest.raises(OpsError, match="alert_status"):
+        service.resolve(store, a, rejected, "Boss", "nothing to do")
+
+
+def test_recurring_zones_and_inspector_workload():
+    al = [{"site_id": "s", "zone_id": z, "evidence": {"last_date": d}} for z, d in (("A1", "2026-10-01"), ("A1", "2026-11-01"), ("B1", "2026-11-01"))]
+    assert ops.recurring(al) == [("s", "A1", 2, "2026-11-01")]
+    tasks = [{"status": s, "assignee": "Sami", "due": d} for s, d in (("assigned", "2026-01-01"), ("in_progress", None), ("completed", "2026-01-01"))]
+    assert ops.workload(tasks, "2026-12-17") == [("Sami", 2, 1)]
 
 
 def test_no_role_grants_platform_administration():

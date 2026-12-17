@@ -68,6 +68,30 @@ def _event(store, ws, actor, action, ref, **kw):
     store.put(ws, "event", {"actor": actor, "action": action, "ref": ref, **kw})
 
 
+# ------------------------------------------------------------------------------------------------ observations and runs
+def record_observation(store, ws, site: dict, results: list[dict], last_date: str) -> None:
+    """Keep the values each image date produced, with their provenance. Written once per site and acquisition date."""
+    num = lambda v: None if v is None or v != v else round(float(v), 4)  # noqa: E731 -- NaN is not valid JSON
+    first = results[0]
+    zones = [{"zone_id": r["zone_id"], "category": r["category"], "score": r["score"], "clear": num(r.get("clear")),
+              **{k: num(r["indicators"].get(k, {}).get("now")) for k in ("NDVI", "NDRE", "NDMI")},
+              **{f"{k}_baseline": num(r["indicators"].get(k, {}).get("baseline")) for k in ("NDVI", "NDRE", "NDMI")},
+              "baseline_from": r.get("baseline_from"), "baseline_to": r.get("baseline_to")} for r in results]
+    try:
+        store.insert(ws, "observation", {
+            "id": f"obs-{site['id']}-{last_date}", "site_id": site["id"], "acquired": last_date, "source": first.get("source"),
+            "resolution_m": first.get("resolution_m"), "processed_at": first.get("processed_at"),
+            "data_class": site["data_class"], "zones": zones})
+    except Conflict:
+        pass  # this acquisition is already stored
+
+
+def record_job(store, ws, site_id: str, status: str, detail: str = "") -> None:
+    """One line per site, day and outcome of the standard analysis."""
+    store.put(ws, "job", {"id": f"job-{site_id}-{dt.date.today().isoformat()}-{status}", "site_id": site_id, "status": status,
+                          "detail": detail[:200], "ran_at": now()})
+
+
 # ------------------------------------------------------------------------------------------------ alerts
 SNAP = ("score", "category", "components", "reasons", "declined", "persistence", "confidence", "importance", "first_date",
         "last_date", "baseline_from", "baseline_to", "n_recent", "n_baseline", "clear", "source", "resolution_m", "processed_at")
@@ -116,6 +140,54 @@ def acknowledge(store, ws, alert: dict, actor: str) -> dict:
     a = _update(store, ws, "alert", {**alert, "status": "acknowledged", "acknowledged_by": actor, "decided_at": now()})
     _event(store, ws, actor, "acknowledge", a["id"], zone=a["zone_id"])
     return a
+
+
+STAGES = ("new", "reviewed", "assigned", "in_progress", "awaiting_verification", "verified", "resolved", "rejected")
+
+
+def stage(alert: dict, tasks: list[dict]) -> str:
+    """Where an alert stands: New, Reviewed, Assigned, Inspection in progress, Verified, then Resolved or Rejected."""
+    if alert["status"] == "closed":
+        if alert.get("outcome") == "false_positive":
+            return "rejected"
+        return "resolved" if alert.get("resolved_at") else "verified"
+    if alert["status"] == "new":
+        return "new"
+    task = next((t for t in tasks if t["id"] == alert.get("task_id")), None)
+    if alert["status"] == "acknowledged" or task is None:
+        return "reviewed"
+    if task["status"] in ("completed", "follow_up"):
+        return "awaiting_verification"
+    return "in_progress" if task["status"] == "in_progress" else "assigned"
+
+
+def resolve(store, ws, alert: dict, actor: str, note: str) -> dict:
+    """Record what was done about a confirmed problem."""
+    alert = _fresh(store, ws, alert)
+    if alert["status"] != "closed" or alert.get("outcome") != "confirmed" or alert.get("resolved_at"):
+        raise OpsError("alert_status")
+    if len(note.strip()) < 5:
+        raise OpsError("invalid", ["action_taken"])
+    a = _update(store, ws, "alert", {**alert, "resolved_at": now(), "resolved_by": actor, "resolution": note.strip()})
+    _event(store, ws, actor, "resolve", a["id"], zone=a["zone_id"])
+    return a
+
+
+def recurring(alerts: list[dict]) -> list[tuple[str, str, int, str]]:
+    """(site, zone, number of alerts, latest observation) for zones alerted more than once."""
+    seen: dict[tuple, list] = {}
+    for a in alerts:
+        seen.setdefault((a["site_id"], a["zone_id"]), []).append(a["evidence"]["last_date"] or "")
+    return sorted(((s, z, len(d), max(d)) for (s, z), d in seen.items() if len(d) > 1), key=lambda x: (-x[2], x[0], x[1]))
+
+
+def workload(tasks: list[dict], today: str) -> list[tuple[str, int, int]]:
+    """(inspector, open tasks, of which overdue)."""
+    people: dict[str, list] = {}
+    for t in tasks:
+        if t["status"] in OPEN_TASK:
+            people.setdefault(t["assignee"], []).append(overdue(t, today))
+    return sorted(((n, len(v), sum(v)) for n, v in people.items()), key=lambda x: (-x[2], -x[1], x[0]))
 
 
 # ------------------------------------------------------------------------------------------------ tasks

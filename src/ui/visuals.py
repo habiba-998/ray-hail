@@ -90,6 +90,11 @@ def site_map(c: Ctx, layer: str, date: str, imagery: bool, show: set[str], task_
             folium.Marker([(z.min_lat + z.max_lat) / 2, (z.min_lon + z.max_lon) / 2], interactive=False, icon=folium.DivIcon(
                 html=f"<div dir='ltr' style=\"font:700 13px 'IBM Plex Sans Arabic','Segoe UI',sans-serif;color:#fff;text-shadow:0 0 3px #000,0 0 5px #000;"
                      f"transform:translate(-50%,-50%);white-space:nowrap;display:inline-block;pointer-events:none\">{text}</div>")).add_to(m)
+    if not demo:  # where inspectors reported they stood (typed coordinates)
+        for i in c.memo.get("inspection") or []:
+            if i["site_id"] == site["id"] and i.get("gps_lat") is not None:
+                folium.CircleMarker([i["gps_lat"], i["gps_lon"]], radius=7, color="#FFFFFF", weight=2, fill=True, fill_color=PALETTE["navy"], fill_opacity=1,
+                                    tooltip=html.escape(tr("Inspection location", "موقع الفحص") + f" · {i['zone_id']} · {i['started_at'][:10]}")).add_to(m)
     if site.get("boundary"):
         folium.PolyLine([[y, x] for x, y in site["boundary"]], color=PALETTE["navy"], weight=4, tooltip=tr("Boundary supplied by the user", "حدود أدخلها المستخدم")).add_to(m)
     phone = "Mobi" in (st.context.headers.get("User-Agent") or "")  # the map is about half as wide there
