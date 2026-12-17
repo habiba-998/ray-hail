@@ -8,7 +8,7 @@ import io
 import streamlit as st
 from PIL import Image, ImageOps
 
-from .. import ops, priority, sites
+from .. import ops, priority, service, sites
 from ..labels import L
 from . import visuals
 from .core import Ctx, actor, attempt, can, cat_pill, class_chip, empty, esc, go, md, note, num, records, rich, section, title
@@ -37,17 +37,27 @@ def _site_filter(c: Ctx, col, key: str) -> str | None:
     return "current" if pick == "current" else None
 
 
+def _assignee_input(c: Ctx, col, label: str, current: str = "", **kw) -> str:
+    """A member picker once accounts exist; a typed name in the demonstration."""
+    if c.user["demo"]:
+        return col.text_input(label, value=current, max_chars=60, **kw)
+    people = service.inspectors(c.user)
+    opts = ["", *people]
+    return col.selectbox(label, opts, index=opts.index(current) if current in opts else 0,
+                         format_func=lambda u: people.get(u, tr("Not assigned", "غير مسندة")), **kw)
+
+
 def _task_form(c: Ctx, key: str, *, zone: str, alert: dict | None, origin: str = "manual") -> None:
     with st.form(f"f_task_{key}", border=False):
         x, y, z = st.columns(3)
-        who = x.text_input(tr("Assign to (inspector)", "إسناد إلى (المفتش)"), max_chars=60, help=tr("Leave empty to keep the task pending.", "اتركه فارغًا لتبقى المهمة بانتظار الإسناد."))
+        who = _assignee_input(c, x, tr("Assign to (inspector)", "إسناد إلى (المفتش)"), help=tr("Leave empty to keep the task pending.", "اتركه فارغًا لتبقى المهمة بانتظار الإسناد."))
         pr = y.selectbox(L("priority", is_ar()), list(ops.PRIORITIES), index=0 if alert and alert["evidence"]["category"] == "HIGH" else 1, format_func=_opt("pr_", False))
         due = z.date_input(L("due", is_ar()), value=c.today + dt.timedelta(days=3), min_value=c.today, format="YYYY-MM-DD")
         txt = st.text_area(L("instructions", is_ar()), value=tr("Check planting condition, irrigation delivery, soil, pests and recent maintenance. Record what you see; the satellite alert does not tell the cause.",
                                                                              "افحص حالة الأشجار ووصول الري والتربة والآفات وأعمال الصيانة الأخيرة. سجّل ما تراه؛ فالتنبيه الفضائي لا يحدد السبب."), max_chars=600, height=90)
         if st.form_submit_button(tr("Create inspection task", "إنشاء مهمة الفحص"), type="primary"):
-            attempt(lambda: st.session_state.update(task_id=ops.create_task(
-                c.store, c.user["ws"], site=c.site, zone_id=zone, actor=actor(c), alert=alert, assignee=who, priority=pr, due=due.isoformat(), instructions=txt, origin=origin)["id"]),
+            attempt(lambda: st.session_state.update(task_id=service.create_task(
+                c.store, c.user, site=c.site, zone_id=zone, actor=actor(c), alert=alert, assignee=who, priority=pr, due=due.isoformat(), instructions=txt, origin=origin)["id"]),
                 tr(f"Task created for zone {zone}. It is now in Field tasks.", f"أُنشئت مهمة للنطاق {zone}، وتظهر الآن في المهام الميدانية."))
 
 
@@ -80,7 +90,11 @@ def alerts_page(c: Ctx) -> None:
                 md("<ul class='why'>" + "".join(f"<li>{rich(priority.reason_text(q, ar))}</li>" for q in ev["reasons"]) + "</ul>" + visuals.score_bars(ev))
                 _facts([(L("site", ar), esc(_site_label(c, x["site_id"]))), (L("last_obs", ar), ltr(ev["last_date"])),
                         (tr("Baseline period", "فترة خط الأساس"), f"{ltr(ev['baseline_from'])} – {ltr(ev['baseline_to'])}"), (L("persistence", ar), ltr(f"{ev['persistence']} / {ev['n_recent']}")),
-                        (L("confidence", ar), L("conf_" + ev["confidence"], ar)), (L("created", ar), ltr(x["created_at"][:16].replace("T", " ")))])
+                        (L("confidence", ar), L("conf_" + ev["confidence"], ar)), (L("created", ar), ltr(x["created_at"][:16].replace("T", " "))),
+                        (tr("Source", "المصدر"), ltr(esc(ev.get("source") or "—"))),
+                        (tr("Analysis resolution", "دقة التحليل"), ltr(f"{ev['resolution_m']} m") if ev.get("resolution_m") else "—"),
+                        (tr("Clear pixels in the recent images", "البكسلات الصافية في الصور الأخيرة"), ltr(f"{ev['clear']:.0%}") if ev.get("clear") is not None and ev["clear"] == ev["clear"] else "—"),
+                        (tr("Processed (UTC)", "وقت المعالجة (UTC)"), ltr((ev.get("processed_at") or "—")[:16].replace("T", " ")))])
                 md(f"<div class='muted'><b>{tr('Recommended action', 'الإجراء الموصى به')}:</b> {rich(priority.action_text(ev['category'], ar))}</div>")
                 if len(x["history"]) > 1:
                     md(f"<div class='muted'><b>{tr('Score by image', 'الدرجة حسب الصورة')}:</b> " + "، ".join(f"{ltr(h['date'])}: {h['score']}" for h in x["history"][-6:]) + "</div>")
@@ -89,7 +103,7 @@ def alerts_page(c: Ctx) -> None:
             elif x["status"] in ("new", "acknowledged"):
                 if x["status"] == "new" and can(c, "alerts"):
                     if st.button(tr("Acknowledge", "تأكيد الاطلاع"), key=f"ack_{x['id']}", icon=":material/done:"):
-                        attempt(lambda x=x: ops.acknowledge(c.store, c.user["ws"], x, actor(c)), tr("Alert acknowledged.", "سُجّل الاطلاع على التنبيه."))
+                        attempt(lambda x=x: service.acknowledge(c.store, c.user, x, actor(c)), tr("Alert acknowledged.", "سُجّل الاطلاع على التنبيه."))
                 if can(c, "tasks"):
                     with st.expander(tr("Create an inspection task", "إنشاء مهمة فحص"), icon=":material/assignment_add:"):
                         _task_form(c, x["id"], zone=x["zone_id"], alert=x)
@@ -120,7 +134,7 @@ def _inspection_form(c: Ctx, t: dict) -> None:
     with st.form(f"f_ins_{t['id']}", border=True):
         md(f"<div class='section-title' style='margin-top:0'>{tr('Inspection form', 'نموذج الفحص')} · {tr('zone', 'النطاق')} {t['zone_id']} · {esc(_site_label(c, t['site_id']))}</div>")
         x, y = st.columns(2)
-        who = x.text_input(L("inspector", ar), value=t["assignee"], max_chars=60)
+        who = x.text_input(L("inspector", ar), value=t["assignee"] if c.user["demo"] else c.user["name"], max_chars=60, disabled=not c.user["demo"])
         day = y.date_input(tr("Inspection date", "تاريخ الفحص"), value=now.date(), max_value=now.date(), format="YYYY-MM-DD")
         t0 = x.time_input(tr("Start time", "وقت البداية"), value=(now - dt.timedelta(minutes=30)).time().replace(second=0, microsecond=0) if now.hour else dt.time(0, 0), step=300)
         t1 = y.time_input(tr("End time", "وقت النهاية"), value=now.time().replace(second=0, microsecond=0), step=300)
@@ -145,7 +159,7 @@ def _inspection_form(c: Ctx, t: dict) -> None:
                     "observations": obs.strip(), "causes": causes, "action": act.strip(), "follow_up": fu, "gps_lat": lat, "gps_lon": lon, "n_photos": len(photos)}
 
             def save():
-                ins = ops.submit_inspection(c.store, c.user["ws"], t, form, actor(c))
+                ins = service.submit_inspection(c.store, c.user, t, form, actor(c))
                 for p in photos:
                     c.store.put(c.user["ws"], "photo", {"inspection_id": ins["id"], "site_id": t["site_id"], "jpeg": p})
                 st.session_state.update(page="records", task_id=t["id"])
@@ -154,23 +168,23 @@ def _inspection_form(c: Ctx, t: dict) -> None:
 
 
 def tasks_page(c: Ctx) -> None:
-    ar, ws = is_ar(), c.user["ws"]
+    ar = is_ar()
     title(tr("Field inspection tasks", "مهام الفحص الميداني"), tr("From assignment to the inspector's report.", "من الإسناد إلى تقرير المفتش."))
     a, b, d = st.columns(3)
     scope = _site_filter(c, a, "tk_site")
-    stat = b.selectbox(L("status", ar), ["open", "all", *ops.TASK_STATUS], format_func=lambda k: tr("All open", "كل المفتوحة") if k == "open" else _opt("ts_")(k), key=f"tk_stat_{ar}")
+    stat = b.selectbox(L("status", ar), ["open", "overdue", "all", *ops.TASK_STATUS], format_func=lambda k: tr("All open", "كل المفتوحة") if k == "open" else tr("Overdue", "المتأخرة") if k == "overdue" else _opt("ts_")(k), key=f"tk_stat_{ar}")
     tasks = [t for t in records(c, "task", scope) if any(s["id"] == t["site_id"] for s in c.sites)]
     people = sorted({t["assignee"] for t in tasks if t["assignee"]})
     mine = c.user["name"] if c.user["role"] == "inspector" and c.user["name"] in people else "all"
     who = d.selectbox(L("assignee", ar), ["all", *people], index=(["all", *people]).index(mine), format_func=lambda p: tr("Everyone", "الجميع") if p == "all" else p, key=f"tk_who_{ar}")
-    rows = [t for t in tasks if (stat == "all" or t["status"] == stat or (stat == "open" and t["status"] in ops.OPEN_TASK)) and (who == "all" or t["assignee"] == who)]
+    rows = [t for t in tasks if (stat == "all" or t["status"] == stat or (stat == "open" and t["status"] in ops.OPEN_TASK) or (stat == "overdue" and ops.overdue(t, c.today.isoformat()))) and (who == "all" or t["assignee"] == who)]
     focus = st.session_state.get("task_id")
     rows.sort(key=lambda t: (t["id"] != focus, t["status"] not in ops.OPEN_TASK, ops.PRIORITIES.index(t["priority"]), t["due"] or "9999"))
     if not rows:
         empty(tr("No task matches. Create one from an alert, or plan a control sample below.", "لا توجد مهمة مطابقة. أنشئ مهمة من تنبيه، أو خطّط عينة ضبط أدناه."))
         demo_loader(c, "tk_demo")
     for t in rows[:MAX_LIST]:
-        late = t["status"] in ops.OPEN_TASK and t["due"] and t["due"] < c.today.isoformat()
+        late = ops.overdue(t, c.today.isoformat())
         with st.container(border=True, key=f"card_tk_{t['id']}"):
             md(f"<div class='zone-card' style='border:0;padding:0'><div class='top'><span class='z'>{tr('Zone', 'النطاق')} {t['zone_id']}</span><span class='chip wait'>{esc(L('ts_' + t['status'], ar))}</span>"
                f"<span class='pill {'HIGH' if t['priority'] == 'urgent' else 'NORMAL' if t['priority'] == 'normal' else 'NO_DATA'}'>{esc(L('pr_' + t['priority'], ar))}</span>"
@@ -186,14 +200,14 @@ def tasks_page(c: Ctx) -> None:
                 with st.expander(tr("Assign or change status", "الإسناد أو تغيير الحالة"), expanded=t["status"] == "pending"):
                     with st.form(f"f_st_{t['id']}", border=False):
                         x, y, z = st.columns([3, 3, 2], vertical_alignment="bottom")
-                        name = x.text_input(L("assignee", ar), value=t["assignee"], max_chars=60)
+                        name = _assignee_input(c, x, L("assignee", ar), t["assignee"] if c.user["demo"] else t.get("assignee_user", ""))
                         new = y.selectbox(tr("New status", "الحالة الجديدة"), list(ops.TRANSITIONS[t["status"]]), format_func=_opt("ts_", False))
                         if z.form_submit_button(tr("Save", "حفظ"), width="stretch"):
-                            attempt(lambda t=t, new=new, name=name: ops.set_task_status(c.store, ws, t, new, actor(c), assignee=name), tr("Task updated.", "حُدّثت المهمة."))
+                            attempt(lambda t=t, new=new, name=name: service.set_task_status(c.store, c.user, t, new, actor(c), assignee=name), tr("Task updated.", "حُدّثت المهمة."))
             if can(c, "inspect") and t["status"] in ("assigned", "in_progress", "follow_up"):
                 if t["status"] != "in_progress":
                     if st.button(tr("Start inspection", "بدء الفحص"), key=f"go_{t['id']}", type="primary", icon=":material/play_arrow:"):
-                        attempt(lambda t=t: ops.set_task_status(c.store, ws, t, "in_progress", actor(c)), tr("Inspection started. Fill in the form when you finish.", "بدأ الفحص. عبّئ النموذج عند الانتهاء."))
+                        attempt(lambda t=t: service.set_task_status(c.store, c.user, t, "in_progress", actor(c)), tr("Inspection started. Fill in the form when you finish.", "بدأ الفحص. عبّئ النموذج عند الانتهاء."))
                 else:
                     _inspection_form(c, t)
             if t["status"] == "completed":
@@ -207,14 +221,14 @@ def tasks_page(c: Ctx) -> None:
             with st.form("f_control", border=False):
                 x, y = st.columns(2)
                 k = x.number_input(tr("Number of zones", "عدد النطاقات"), 1, 8, 3)
-                name = y.text_input(tr("Assign to (inspector)", "إسناد إلى (المفتش)"), max_chars=60)
+                name = _assignee_input(c, y, tr("Assign to (inspector)", "إسناد إلى (المفتش)"))
                 if st.form_submit_button(tr("Create control tasks", "إنشاء مهام الضبط")):
                     here = records(c, "task")
                     picked = ops.control_sample(c.a.results, here, int(k), seed=len(here) + 1)
                     if not picked:
                         st.warning(tr("No zone without an alert is available.", "لا يوجد نطاق متاح بلا تنبيه."))
                     else:
-                        attempt(lambda: [ops.create_task(c.store, ws, site=c.site, zone_id=z, actor=actor(c), assignee=name, due=(c.today + dt.timedelta(days=7)).isoformat(), origin="control") for z in picked],
+                        attempt(lambda: [service.create_task(c.store, c.user, site=c.site, zone_id=z, actor=actor(c), assignee=name, due=(c.today + dt.timedelta(days=7)).isoformat(), origin="control") for z in picked],
                                 tr("Control tasks created: ", "أُنشئت مهام الضبط: ") + "، ".join(picked))
         with st.expander(tr("Inspect a specific zone", "فحص نطاق محدد"), icon=":material/add_task:"):
             z = st.selectbox(L("zone", ar), [r["zone_id"] for r in c.a.results], key="tk_zone")
@@ -227,7 +241,7 @@ def tasks_page(c: Ctx) -> None:
 
 # ------------------------------------------------------------------------------------------------ 7. records
 def records_page(c: Ctx) -> None:
-    ar, ws = is_ar(), c.user["ws"]
+    ar = is_ar()
     title(tr("Inspection records", "سجلات الفحص"), tr("What the satellite signalled, what the inspector found, and what the specialist decided.", "ما أشارت إليه الأقمار الصناعية، وما وجده المفتش، وما قرره المختص."))
     a, b, d = st.columns(3)
     scope = _site_filter(c, a, "rc_site")
@@ -267,10 +281,10 @@ def records_page(c: Ctx) -> None:
                         res = x.selectbox(tr("Decision", "القرار"), opts, index=opts.index(i["outcome"]), format_func=_opt("out_", False))
                         rate = y.selectbox(tr("Your own priority rating", "تقديرك للأولوية"), ["none", "HIGH", "REVIEW", "NORMAL"], format_func=lambda k: tr("Not rated", "بلا تقدير") if k == "none" else L("cat_" + k, ar),
                                            help=tr("Used to measure agreement between SATRA and specialists.", "يُستخدم لقياس التوافق بين ساترا والمختصين."))
-                        name = z.text_input(tr("Specialist name", "اسم المختص"), value=c.user["name"], max_chars=60)
+                        name = z.text_input(tr("Specialist name", "اسم المختص"), value=c.user["name"], max_chars=60, disabled=not c.user["demo"])
                         txt = st.text_input(tr("Reason (optional)", "السبب (اختياري)"), max_chars=300)
                         if st.form_submit_button(tr("Save decision", "حفظ القرار"), type="primary"):
-                            attempt(lambda i=i, res=res, rate=rate, name=name, txt=txt: ops.verify(c.store, ws, i, outcome=res, specialist=name, specialist_priority=None if rate == "none" else rate, note=txt),
+                            attempt(lambda i=i, res=res, rate=rate, name=name, txt=txt: service.verify(c.store, c.user, i, outcome=res, specialist=name, specialist_priority=None if rate == "none" else rate, note=txt),
                                     tr("Decision saved. KPIs were updated.", "حُفظ القرار وحُدّثت المؤشرات."))
             else:
                 st.caption(tr("Waiting for an environmental specialist to verify.", "بانتظار تحقق مختص بيئي."))

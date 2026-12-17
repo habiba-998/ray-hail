@@ -215,9 +215,7 @@ def navigation_and_filters() -> None:
     n.click("Save importance")
     check("Priorities were recalculated" in n.text() and not n.at.exception, "site importance is saved")
     n.set(role="admin", page="admin")
-    check("Preliminary internal estimates" in n.text() and re.search(r"\b20\b", n.text()), "admin sees the labelled internal estimate (20 sites)")
-    n.set(role="manager")
-    check("Preliminary internal estimates" not in n.text(), "other roles do not see the business estimate")
+    check("Activity log" in n.text() and not re.search("internal estimate|Fixed cost|Initial funding", n.text()), "no internal cost estimates are shown, even to administrators")
 
 
 def unavailable() -> None:

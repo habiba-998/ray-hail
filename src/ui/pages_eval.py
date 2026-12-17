@@ -5,7 +5,7 @@ import datetime as dt
 
 import streamlit as st
 
-from .. import access, ops, priority, reports, sites
+from .. import access, ops, priority, reports, service, sites
 from ..labels import L
 from .core import MAX_CLOUD, Ctx, actor, attempt, can, class_chip, empty, esc, field_list, log, md, note, num, pct, records, rich, section, table, tiles, title
 from .i18n import is_ar, ltr, tr
@@ -16,7 +16,7 @@ TARGET_NOTE = ("Target — to be validated through the proposed field trial.", "
 
 # ------------------------------------------------------------------------------------------------ 8. trial
 def trial_page(c: Ctx) -> None:
-    ar, ws = is_ar(), c.user["ws"]
+    ar = is_ar()
     title(tr("Field trial and impact", "التجربة الميدانية والأثر"), tr("An eight-week trial at one afforestation site, approved by its owner, will test whether SATRA's priorities are right and whether they save time.",
                                                                        "تجربة لمدة ثمانية أسابيع في موقع تشجير واحد بموافقة مالكه، لاختبار صحة أولويات ساترا وقدرتها على توفير الوقت."))
     trial = next(iter(records(c, "trial")), None)
@@ -86,7 +86,7 @@ def trial_page(c: Ctx) -> None:
                     if errs:
                         st.error(tr("Not saved. Please check: ", "لم يُحفظ. يُرجى مراجعة: ") + field_list(errs))
                     else:
-                        attempt(lambda: c.store.put(ws, "trial", rec), tr("Trial saved.", "حُفظت التجربة."))
+                        attempt(lambda: service.put(c.store, c.user, "trial", rec), tr("Trial saved.", "حُفظت التجربة."))
     if trial:
         met = {"prioritisation": tr("Time to set priorities", "زمن تحديد الأولويات"), "inspection": tr("Time for one field inspection", "وقت فحص ميداني واحد")}
         ph = {"baseline": tr("Before SATRA (baseline)", "قبل ساترا (خط الأساس)"), "trial": tr("With SATRA (trial)", "مع ساترا (التجربة)")}
@@ -102,7 +102,7 @@ def trial_page(c: Ctx) -> None:
                         if v1 is None or len(src.strip()) < 3:
                             st.error(tr("Enter the minutes and the source of the measurement.", "أدخل الدقائق ومصدر القياس."))
                         else:
-                            attempt(lambda: c.store.put(ws, "measure", {"trial_id": trial["id"], "metric": m1, "phase": p1, "value": v1, "source": src.strip(), "by": actor(c), "date": c.today.isoformat(), "data_class": "SIMULATED" if dc == "SIMULATED" else "PENDING"}),
+                            attempt(lambda: service.put(c.store, c.user, "measure", {"trial_id": trial["id"], "metric": m1, "phase": p1, "value": v1, "source": src.strip(), "by": actor(c), "date": c.today.isoformat(), "data_class": "SIMULATED" if dc == "SIMULATED" else "PENDING"}),
                                     tr("Measurement added.", "أُضيف القياس."))
         if ms:
             table([tr("Metric", "المؤشر"), tr("Phase", "المرحلة"), tr("Minutes", "الدقائق"), tr("Source", "المصدر"), tr("Date", "التاريخ"), L("data_class", ar)],
@@ -121,8 +121,14 @@ def reports_page(c: Ctx) -> None:
     title(tr("Reports and exports", "التقارير والتصدير"), tr("Files follow the interface language and the selected site, and state whether the data are real or simulated.", "تتبع الملفات لغة الواجهة والموقع المحدد، وتوضح هل البيانات حقيقية أم محاكاة."))
     if not need_analysis(c):
         return
-    al, tk, ins = records(c, "alert"), records(c, "task"), records(c, "inspection")
-    ctx = {"site": c.site, "results": c.a.results, "series": c.a.series, "alerts": al, "tasks": tk, "inspections": ins, "kpis": ops.kpis(al, tk, ins), "start": c.start.isoformat(), "end": c.end.isoformat(),
+    x, y = st.columns(2)
+    since = x.date_input(tr("Field records from (optional)", "السجلات الميدانية من (اختياري)"), value=None, max_value=c.today, format="YYYY-MM-DD", key="rp_from")
+    until = y.date_input(tr("Field records to (optional)", "السجلات الميدانية إلى (اختياري)"), value=None, max_value=c.today, format="YYYY-MM-DD", key="rp_to")
+    if since and until and since > until:
+        st.error(tr("The start date is after the end date.", "تاريخ البداية بعد تاريخ النهاية."))
+        return
+    al, tk, ins = (reports.in_period(records(c, k), since, until) for k in ("alert", "task", "inspection"))
+    ctx = {"records_from": since, "records_to": until, "site": c.site, "results": c.a.results, "series": c.a.series, "alerts": al, "tasks": tk, "inspections": ins, "kpis": ops.kpis(al, tk, ins), "start": c.start.isoformat(), "end": c.end.isoformat(),
            "last_date": c.a.last_date, "n_dates": len(c.a.dates)}
     section(tr("Contents of the report", "محتوى التقرير"))
     high, rev = (sum(r["category"] == x for r in c.a.results) for x in ("HIGH", "REVIEW"))
@@ -209,7 +215,7 @@ def admin_page(c: Ctx) -> None:
     else:
         note(tr(f"Signed in as {c.user['name']}, organization {c.user['org']}. Records of other organizations are not accessible.", f"تسجيل الدخول باسم {c.user['name']}، المنظمة {c.user['org']}. لا يمكن الوصول إلى سجلات المنظمات الأخرى."))
     names = {"sites": tr("Edit sites", "تعديل المواقع"), "alerts": tr("Acknowledge alerts", "تأكيد التنبيهات"), "tasks": tr("Assign tasks", "إسناد المهام"), "inspect": tr("Record inspections", "تسجيل الفحوص"), "verify": tr("Verify results", "التحقق من النتائج"),
-             "trial": tr("Edit the trial", "تعديل التجربة"), "export": tr("Export", "التصدير"), "admin": tr("Business estimates", "التقديرات المالية")}
+             "trial": tr("Edit the trial", "تعديل التجربة"), "export": tr("Export", "التصدير"), "admin": tr("Manage users, view activity", "إدارة المستخدمين وسجل النشاط")}
     table([tr("Role", "الدور"), *names.values()], [[r[1 if ar else 0], *("✓" if access.can(k, p) else "–" for p in names)] for k, r in access.ROLES.items()])
     section(tr("Storage", "التخزين"))
     if c.store.permanent:
@@ -218,7 +224,7 @@ def admin_page(c: Ctx) -> None:
         note(tr("Records are stored in a local file. On Streamlit Community Cloud this file is erased when the app restarts, so export what you need. Permanent storage requires the Supabase setup described in DEPLOYMENT.md.",
                 "تُحفظ السجلات في ملف محلي، ويُمسح هذا الملف عند إعادة تشغيل التطبيق على Streamlit Community Cloud، فصدّر ما تحتاج إليه. يتطلب التخزين الدائم إعداد Supabase الموضح في DEPLOYMENT.md."), "warn")
     if not can(c, "admin"):
-        st.caption(tr("Business estimates and the activity log are visible to organization administrators only.", "تظهر التقديرات المالية وسجل النشاط لمدير المنظمة فقط."))
+        st.caption(tr("The activity log is visible to organization administrators only.", "يظهر سجل النشاط لمدير المنظمة فقط."))
         return
     section(tr("Activity log", "سجل النشاط"))
     ev = [e for e in records(c, "event", None) if e["action"] != "analysis"][:20]
@@ -228,17 +234,3 @@ def admin_page(c: Ctx) -> None:
               [[ltr(e["created_at"][:16].replace("T", " ")), esc(e["actor"]), esc(acts.get(e["action"]) or tr("changed task status: ", "غيّر حالة المهمة: ") + L("ts_" + e["action"].removeprefix("task_"), ar)), e.get("zone", "—")] for e in ev], raw=(0, 1, 2))
     else:
         empty(tr("No activity yet.", "لا يوجد نشاط بعد."))
-    section(tr("Business assumptions (internal)", "الافتراضات المالية (داخلية)"))
-    note(tr("Preliminary internal estimates from the second deliverable (section on the business model). They are not prices, quotes or signed commitments.", "تقديرات داخلية أولية من المخرج الثاني (نموذج العمل)، وليست أسعارًا أو عروضًا أو التزامات موقعة."), "warn")
-    x, y, z, w = st.columns(4)
-    fixed = x.number_input(tr("Fixed cost per year (SAR)", "التكلفة الثابتة سنويًا (ريال)"), 0, 10_000_000, 50_000, 1000)
-    price = y.number_input(tr("Subscription per site per year", "الاشتراك لكل موقع سنويًا"), 0, 1_000_000, 12_000, 500)
-    var = z.number_input(tr("Variable cost per site per year", "التكلفة المتغيرة لكل موقع سنويًا"), 0, 1_000_000, 2_000, 500)
-    fund = w.number_input(tr("Initial funding", "التمويل الأولي"), 0, 10_000_000, 150_000, 5000)
-    m = price - var
-    up = lambda v: "—" if m <= 0 else str(-(-int(v) // int(m)))  # noqa: E731 -- ceiling division
-    tiles([(f"{m:,}", tr("Contribution per site (SAR)", "هامش المساهمة لكل موقع (ريال)")), (up(fixed), tr("Paying sites to cover fixed cost", "مواقع مدفوعة لتغطية التكلفة الثابتة")),
-           (up(fixed + fund), tr("Sites to also recover initial funding in one year", "مواقع لاسترداد التمويل الأولي أيضًا خلال سنة"))])
-    if c.legacy_counts is not None:
-        section(tr("Earlier inspection log", "سجل الفحص السابق"))
-        md(f"<div class='muted'>{tr('Records kept from the previous version, untouched', 'سجلات محفوظة من الإصدار السابق دون تعديل')}: {ltr(c.legacy_counts)}</div>")

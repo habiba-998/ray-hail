@@ -57,9 +57,16 @@ def inspections_table(ins: list[dict], ar: bool) -> pd.DataFrame:
                           L("data_class", ar): CLASS[i["data_class"]][1 if ar else 0]} for i in ins])
 
 
+def in_period(records: list[dict], since: dt.date | None, until: dt.date | None) -> list[dict]:
+    """Records created inside the reporting period (either end may be open). Days are UTC days."""
+    lo, hi = since.isoformat() if since else "", until.isoformat() if until else "9999"
+    return [r for r in records if lo <= r["created_at"][:10] <= hi]
+
+
 def info_rows(ctx: dict, ar: bool) -> list[tuple[str, str]]:
-    s = ctx["site"]
-    return [(L("site", ar), site_name(s, ar)), (L("data_class", ar), CLASS[s["data_class"]][1 if ar else 0]),
+    s, a, b = ctx["site"], ctx.get("records_from"), ctx.get("records_to")
+    period = [("فترة السجلات الميدانية" if ar else "Field records period", f"{a or '…'} – {b or '…'}")] if a or b else []
+    return period + [(L("site", ar), site_name(s, ar)), (L("data_class", ar), CLASS[s["data_class"]][1 if ar else 0]),
             (L("coverage", ar), f"{area_km2(s):.0f} {'كم²' if ar else 'km²'} · 16 {L('grid_cells', ar)}"),
             (L("sources", ar), L("sources_demo" if s["kind"] == "demo" else "sources_real", ar)),
             (L("period", ar), f"{ctx['start']} – {ctx['end']}"), (L("last_obs", ar), ctx["last_date"] or "—"),

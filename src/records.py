@@ -18,7 +18,7 @@ import requests
 
 from .storage import LOCAL_DIR
 
-KINDS = ("site", "alert", "task", "inspection", "photo", "trial", "measure", "event")
+KINDS = ("site", "alert", "task", "inspection", "photo", "trial", "measure", "event", "org", "user")
 PAGE = 1000
 
 
@@ -26,11 +26,16 @@ def now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 
 
+class Conflict(Exception):
+    """The record already exists, or somebody else changed it since it was read."""
+
+
 def _stamp(kind: str, rec: dict) -> dict:
     if kind not in KINDS:
         raise ValueError(f"unknown record kind {kind}")
     t = now()
-    return {**rec, "id": rec.get("id") or uuid.uuid4().hex[:12], "created_at": rec.get("created_at") or t, "updated_at": t}
+    return {**rec, "id": rec.get("id") or uuid.uuid4().hex[:12], "created_at": rec.get("created_at") or t, "updated_at": t,
+            "rev": int(rec.get("rev") or 0) + 1}
 
 
 class SQLiteRecords:
@@ -54,6 +59,27 @@ class SQLiteRecords:
             c.execute("INSERT INTO satra_records VALUES (?,?,?,?,?,?) ON CONFLICT(ws, id) DO UPDATE SET payload=excluded.payload, "
                       "updated_at=excluded.updated_at",
                       (rec["id"], ws, kind, json.dumps(rec, ensure_ascii=False), rec["created_at"], rec["updated_at"]))
+        return rec
+
+    def insert(self, ws: str, kind: str, rec: dict) -> dict:
+        """Create only: an existing id is never overwritten."""
+        rec = _stamp(kind, rec)
+        try:
+            with closing(self._con()) as c, c:
+                c.execute("INSERT INTO satra_records VALUES (?,?,?,?,?,?)",
+                          (rec["id"], ws, kind, json.dumps(rec, ensure_ascii=False), rec["created_at"], rec["updated_at"]))
+        except sqlite3.IntegrityError as exc:
+            raise Conflict(rec["id"]) from exc
+        return rec
+
+    def update(self, ws: str, kind: str, rec: dict) -> dict:
+        """Write only if the stored revision is still the one `rec` was read with."""
+        seen, rec = rec.get("rev"), _stamp(kind, rec)
+        with closing(self._con()) as c, c:
+            n = c.execute("UPDATE satra_records SET payload=?, updated_at=? WHERE ws=? AND id=? AND json_extract(payload, '$.rev') IS ?",
+                          (json.dumps(rec, ensure_ascii=False), rec["updated_at"], ws, rec["id"], seen)).rowcount
+        if n != 1:
+            raise Conflict(rec["id"])
         return rec
 
     def list(self, ws: str, kind: str) -> list[dict]:
@@ -84,6 +110,26 @@ class SupabaseRecords:
         self._call("POST", headers={"Prefer": "resolution=merge-duplicates"}, params={"on_conflict": "ws,id"},
                    json={"id": rec["id"], "ws": ws, "kind": kind, "payload": rec, "created_at": rec["created_at"],
                          "updated_at": rec["updated_at"]})
+        return rec
+
+    def insert(self, ws: str, kind: str, rec: dict) -> dict:
+        rec = _stamp(kind, rec)
+        try:
+            self._call("POST", json={"id": rec["id"], "ws": ws, "kind": kind, "payload": rec, "created_at": rec["created_at"],
+                                     "updated_at": rec["updated_at"]})
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code == 409:
+                raise Conflict(rec["id"]) from exc
+            raise
+        return rec
+
+    def update(self, ws: str, kind: str, rec: dict) -> dict:
+        seen, rec = rec.get("rev"), _stamp(kind, rec)
+        changed = self._call("PATCH", headers={"Prefer": "return=representation"},
+                             params={"ws": f"eq.{ws}", "id": f"eq.{rec['id']}", "payload->>rev": "is.null" if seen is None else f"eq.{seen}"},
+                             json={"payload": rec, "updated_at": rec["updated_at"]})
+        if not changed:
+            raise Conflict(rec["id"])
         return rec
 
     def list(self, ws: str, kind: str) -> list[dict]:

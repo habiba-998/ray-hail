@@ -104,6 +104,11 @@ def analyse(site: dict, start: dt.date, end: dt.date, baseline_days: int) -> Ctx
     results = priority.assess_site(series, lst, baseline_days=baseline_days, unusual_share=share, contamination=ml.IF_CONTAMINATION,
                                    importance={z: "high" if z in (site.get("zones_high") or []) else site.get("importance", "normal") for z in zones.zone_id},
                                    zone_ids=list(zones.zone_id))
+    # provenance stored with every alert: where the numbers came from and when they were computed
+    source = "Simulated series" if site["kind"] == "demo" else "Sentinel-2 L2A (Google Earth Engine)"
+    stamp = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    for r in results:
+        r.update(source=source, resolution_m=None if site["kind"] == "demo" else 20, processed_at=stamp)
     cloud = series.groupby("date").cloud.first().reindex(pd.to_datetime([last])).iloc[0] if "cloud" in series else np.nan
     return Ctx(zones=zones, bounds=b, series=series, lst=lst, dates=dates, last_date=last, results=results, inside=inside, n_pix=n_pix, hazy=hazy,
                n_raw=int(series.date.nunique()), cloud=None if cloud != cloud else float(cloud),
@@ -162,6 +167,11 @@ ERRORS = {
     "specialist": ("Enter the specialist's name.", "أدخل اسم المختص."),
     "priority": ("Choose the urgency.", "اختر درجة الاستعجال."),
     "demo_only": ("Demonstration records can only be loaded on the demonstration site.", "لا تُحمَّل السجلات التوضيحية إلا على الموقع التوضيحي."),
+    "forbidden": ("Your role does not allow this.", "لا يسمح دورك بهذا الإجراء."),
+    "stale": ("Somebody changed this record in the meantime. The page now shows the latest version; check it and try again.", "عدّل شخص آخر هذا السجل للتو. تعرض الصفحة الآن أحدث نسخة؛ راجعها ثم أعد المحاولة."),
+    "assignee_unknown": ("Choose a member of your organization.", "اختر أحد أعضاء منظمتك."),
+    "not_yours": ("This task is assigned to someone else.", "هذه المهمة مسندة إلى شخص آخر."),
+    "own_inspection": ("Another specialist must verify an inspection you submitted.", "يجب أن يتحقق مختص آخر من فحص أرسلته بنفسك."),
     "demo_loaded": ("This workspace already contains demonstration tasks.", "تحتوي مساحة العمل هذه على مهام توضيحية مسبقًا."),
 }
 FIELDS = {

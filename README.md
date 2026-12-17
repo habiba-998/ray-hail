@@ -29,7 +29,8 @@ It serves environmental authorities, municipalities, afforestation project owner
 | Trial and impact | Eight-week trial, targets, measurements, method |
 | Reports and exports | PDF, Excel, CSV |
 | Data and methods | Datasets, processing steps, models in use, limits |
-| Administration | Roles, storage, activity log, internal estimates |
+| Organization and users | Members, roles, temporary passwords (organization accounts only) |
+| Administration | Roles, storage, activity log |
 
 ## How priority is calculated
 
@@ -75,6 +76,19 @@ Without Earth Engine credentials only the simulated site can be analysed.
 
 Examples: `.streamlit/secrets.toml.example`. Deployment: [DEPLOYMENT.md](DEPLOYMENT.md). Never commit secrets.
 
+## Accounts
+
+Three modes, chosen by Streamlit Secrets (template: `.streamlit/secrets.toml.example`):
+
+| Mode | Set | Behaviour |
+|---|---|---|
+| Open demonstration (default) | nothing | No sign-in; roles are simulated; private workspace per browser link |
+| Fixed accounts | `[satra_users.<name>]` | Sign-in; accounts edited in secrets |
+| Organization accounts | `[satra] accounts = "database"` | Registration, user management, forced change of temporary passwords; demonstration and test scenes are hidden from customer workspaces |
+
+A forgotten password is reset by the organization administrator; there is no e-mail service. Sessions end after
+30 minutes without activity, and on page reload.
+
 ## Test
 
 ```bash
@@ -82,6 +96,7 @@ python -m pytest tests -q
 python -m tests.core_test
 python -m tests.smoke_test
 python -m tests.ui_test [EARTH_ENGINE_PROJECT]
+python -m tests.e2e_test                    # company registers ... verified report (satellite download stubbed)
 python -m tests.ee_check EARTH_ENGINE_PROJECT
 ```
 
@@ -91,6 +106,7 @@ On Windows set `PYTHONUTF8=1`.
 
 [Requirements audit](docs/01_requirements_audit.md) · [Implementation](docs/02_implementation_summary.md) ·
 [Scientific validation](docs/03_scientific_validation.md) · [Testing](docs/04_testing_report.md) ·
+[Release readiness](docs/06_productization_report.md) ·
 [Readiness](docs/05_readiness.md) · [Screenshots](docs/screenshots.md)
 
 ## Layout
