@@ -228,7 +228,9 @@ try:
 except Exception as exc:  # noqa: BLE001 -- e.g. database configured but its table is missing
     storage_stop(exc)
 over = {r["override_for"]: r for r in reversed(saved) if r.get("override_for")}
-builtin = sites.builtin_sites()
+# simulated content exists only where someone switches it on (rehearsals and tests); the public site shows real data only
+demo_on = str(os.environ.get("SATRA_DEMO") or settings.get("demo") or "").lower() in ("1", "true")
+builtin = [s for s in sites.builtin_sites() if demo_on or s["kind"] != "demo"]
 if not user["demo"]:
     builtin = [s for s in builtin if s["id"] in user["sites"] and s["kind"] == "scene"]
 every = builtin + [sites.user_site(r) for r in reversed(saved) if not r.get("override_for")]
@@ -255,7 +257,7 @@ if not c.sites:  # a new organisation or account: the first thing to do is to ad
 ids = [s["id"] for s in c.sites]
 wanted = ss.pop("_open_site", None) or ss.get("site_id") or qp.get("site")
 first_real = next((i for i in ids if i != sites.DEMO_ID), ids[0])
-ss.site_id = wanted if wanted in ids else first_real if use_ee or not user["demo"] else sites.DEMO_ID
+ss.site_id = wanted if wanted in ids else first_real if use_ee or sites.DEMO_ID not in ids else sites.DEMO_ID
 c.site = next(s for s in c.sites if s["id"] == ss.site_id)
 
 

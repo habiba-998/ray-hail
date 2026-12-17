@@ -76,6 +76,11 @@ Without Earth Engine credentials only the simulated site can be analysed.
 
 Examples: `.streamlit/secrets.toml.example`. Deployment: [DEPLOYMENT.md](DEPLOYMENT.md). Never commit secrets.
 
+## Demonstration content
+
+The simulated site and its example records are hidden by default. Show them only for rehearsals or tests with
+`[satra] demo = true` in secrets or `SATRA_DEMO=1`.
+
 ## Accounts
 
 Three modes, chosen by Streamlit Secrets (template: `.streamlit/secrets.toml.example`):

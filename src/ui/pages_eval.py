@@ -193,7 +193,7 @@ def data_page(c: Ctx) -> None:
               rows, raw=tuple(range(7)))
         if demo:
             note(tr("These rows describe simulated observations that imitate the structure of the two satellite products. No satellite measured this site.", "تصف هذه الصفوف ملاحظات محاكاة تشبه بنية منتجي القمرين. لم يرصد أي قمر صناعي هذا الموقع."), "warn")
-    conn = (tr("Connected to Google Earth Engine", "متصل بخدمة Google Earth Engine"), "ok") if c.ee_ok else (tr("Google Earth Engine is not configured or not reachable: only the demonstration site can be analysed", "خدمة Google Earth Engine غير مهيأة أو غير متاحة: يمكن تحليل الموقع التوضيحي فقط"), "wait")
+    conn = (tr("Connected to Google Earth Engine", "متصل بخدمة Google Earth Engine"), "ok") if c.ee_ok else (tr("Google Earth Engine is not configured or not reachable", "خدمة Google Earth Engine غير مهيأة أو غير متاحة"), "wait")
     md(f"<div style='margin-top:8px'><span class='chip {conn[1]}'>{esc(conn[0])}</span></div>")
 
     section(tr("Processing steps", "خطوات المعالجة"))
@@ -218,7 +218,8 @@ def data_page(c: Ctx) -> None:
     section(L("limits", ar))
     md("<ul class='why'>" + "".join(f"<li>{rich(L(f'lim_{i}', ar))}</li>" for i in range(1, 8)) + "</ul>")
     section(tr("What the labels mean", "معاني التصنيفات"))
-    md("<div class='legend'>" + "".join(class_chip(k) for k in ("REAL", "SIMULATED", "PENDING", "FIELD_VERIFIED", "UNAVAILABLE")) + "</div>")
+    demo_on = any(x["kind"] == "demo" for x in c.sites)
+    md("<div class='legend'>" + "".join(class_chip(k) for k in ("REAL", "SIMULATED", "PENDING", "FIELD_VERIFIED", "UNAVAILABLE") if demo_on or k != "SIMULATED") + "</div>")
     st.caption(tr("Contains modified Copernicus Sentinel data. Landsat data courtesy of the U.S. Geological Survey. Weather: ERA5-Land, ECMWF / Copernicus.", "يتضمن بيانات معدلة من Copernicus Sentinel. بيانات Landsat من هيئة المساحة الجيولوجية الأمريكية. الطقس: ERA5-Land من ECMWF / Copernicus."))
 
 
