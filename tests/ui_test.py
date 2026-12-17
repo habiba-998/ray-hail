@@ -13,6 +13,7 @@ import tempfile
 
 os.environ["SATRA_DATA_DIR"] = tempfile.mkdtemp(prefix="satra_test_")
 os.environ.pop("EE_PROJECT", None)
+os.environ["SATRA_DEMO"] = "1"  # the journeys use the simulated site; launch_mode() checks the public default
 
 from streamlit.testing.v1 import AppTest  # noqa: E402
 
@@ -261,6 +262,25 @@ def missing_table() -> None:
     st.cache_resource.clear()
 
 
+def launch_mode() -> None:
+    """The public default: nothing simulated anywhere, and no substitute values when the satellite service is missing."""
+    os.environ.pop("SATRA_DEMO")
+    try:
+        a = App(ws="launchworkspace1", site="demo-afforestation")
+        for lang in ("en", "ar"):
+            for page in PAGES:
+                if page == "org":
+                    continue
+                a.set(lang=lang, page=page)
+                a.clean(f"launch {lang}/{page}")
+                check(not re.search("DEMONSTRATION|Demonstration afforestation|Load example field|توضيحي – بيانات محاكاة|موقع تشجير توضيحي", a.text()),
+                      f"launch {lang}/{page}: nothing simulated is offered")
+        a.set(lang="en", page="overview")
+        check("DATA UNAVAILABLE" in a.text() and "Working in this prototype" not in a.text(), "launch: missing data is stated, and no presentation text")
+    finally:
+        os.environ["SATRA_DEMO"] = "1"
+
+
 def signed_in() -> None:
     from src.access import hash_password
     users = {"satra_users": {
@@ -300,6 +320,7 @@ def main(project: str | None) -> int:
     unavailable()
     missing_table()
     signed_in()
+    launch_mode()
     if project:
         r = App(ws="realworkspace01", site="hail-scene-1", project=project)
         every_page(r, "real", {"ar": "بيانات حقيقية – رصد فضائي", "en": "REAL DATA – satellite observations"})

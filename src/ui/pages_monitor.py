@@ -146,7 +146,7 @@ def overview(c: Ctx) -> None:
                      ltr(f"{sum(x['verified'] for x in mine)} / {len(mine)}")])
     table([L("site", ar), L("data_class", ar), L("last_obs", ar), L("cat_HIGH", ar), L("cat_REVIEW", ar), L("k_active_alerts", ar), tr("Verified / inspected", "متحقق / مفحوص")], rows, raw=(0, 1, 6))
 
-    if org:  # a customer workspace shows its own operations, not the project's presentation material
+    if org or not any(s["kind"] == "demo" for s in c.sites):  # presentation material belongs to the demonstration only
         return
     section(tr("How it works", "كيف تعمل المنصة"))
     st_txt = {"ok": ("ok", tr("Implemented", "منفّذ")), "wait": ("wait", tr("Tool ready, results need a field trial", "الأداة جاهزة والنتائج تنتظر التجربة"))}
